@@ -1,0 +1,40 @@
+version: "2"
+
+run:
+  go: "1.27"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - errcheck
+    - errorlint
+    - gocritic
+    - gosec
+    - govet
+    - misspell
+    - nolintlint
+    - revive
+    - staticcheck
+    - unparam
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    generated: lax
+    presets: []
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G304"
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/saddemu/safeftp
