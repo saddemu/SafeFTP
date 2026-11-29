@@ -1,0 +1,27 @@
+title = "SafeFTP gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "personal-home-path"
+description = "Absolute home directory path of a person; use /srv/..., /mnt/data/... or /data/... in examples"
+# The match keeps one leading delimiter (or file start) so it is not a bare
+# "/home/name" string, which the default config's global allowlist would otherwise suppress.
+regex = '''(?:^|[^\w/])(?:(?:/Users|/home)/[A-Za-z0-9._-]+\b|[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+)'''
+keywords = ["/users/", "/home/", "\\users\\"]
+
+[[rules]]
+id = "private-ipv4"
+description = "RFC1918 address; only the compose subnet 172.30.53.0/24 is allowed"
+regex = '''\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b'''
+keywords = ["10.", "172.", "192.168."]
+
+[[rules.allowlists]]
+description = "documented compose subnet 172.30.53.0/24"
+regexTarget = "match"
+regexes = ['''^172\.30\.53\.\d{1,3}$''']
+
+[[allowlists]]
+description = "this file defines the patterns"
+paths = ['''^\.gitleaks\.toml$''']
