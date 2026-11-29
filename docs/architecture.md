@@ -1,0 +1,535 @@
+# SafeFTP — Architecture and design
+
+Status: **approved**.
+This document records the decisions taken on top of the brief, the places where it
+deviates from the brief (marked **Deviation**), and the calls left to the implementer
+(marked **Builder's call**). Threats and mitigations live in
+[`docs/threat-model.md`](threat-model.md).
+
+> Despite the name, SafeFTP does **not** speak the FTP protocol. It is a read-only
+> HTTP(S) file server. The name is historical; the README says so in its first line.
+
+## 1. Intent
+
+Publish a handful of host directories to the Internet, download-only, for anyone,
+with no accounts. The code is public and will be reviewed by strangers, so the
+priorities are, in order:
+
+1. no byte outside the configured roots is ever served and the host layout is never disclosed;
+2. downloaded files are provably the files on disk (TLS in transit, SHA-256, optional minisign);
+3. large downloads are fast and resumable;
+4. minimal resource usage, especially at idle;
+5. a pleasant, accessible, JS-optional UI.
+
+### Goals
+
+- Serve files from N *sections*, each grouping M *sources* (read-only mounts).
+- Browsing, download and search all work with JavaScript disabled.
+- Resume and parallel ranges (`wget -c`, `curl -C -`, `aria2c -x16`) on files up to 50 GB.
+- `SHA256SUMS` per directory, `Repr-Digest` per file, optional minisign signature.
+- One `compose.yaml` that runs on any Docker host, behind the operator's nginx on the host OS
+  (`examples/nginx.conf.example`).
+- Reproducible, signed, multi-arch image with SBOM and provenance.
+
+### Non-goals
+
+- The FTP/FTPS/SFTP protocols.
+- Uploads, deletes, renames, admin UI, accounts and authentication.
+- Server-side zip or tar of folders. It would break Range/resume and burn CPU.
+  Whole-folder download is `wget -r -np -c` on the HTML index, then `sha256sum -c`.
+- Inline preview, thumbnails or media streaming pages. Every file is an attachment.
+- TLS termination inside the Go process, or a bundled TLS proxy (Caddy and similar).
+  TLS, HTTP/2 and HTTP/3 are the job of the operator's nginx on the host.
+- Horizontal scaling and multi-node caches.
+
+### Anti-goals (failure even if it "works")
+
+- Any response revealing a host path, an internal error, or a file outside a root.
+- A resumed 50 GB download that restarts from zero because a validator changed.
+- Personal or operator data in the repository or its history.
+- Measurable CPU or disk activity while nobody is downloading.
+
+### Sizing assumptions (agreed)
+
+| Quantity | Design target |
+|---|---|
+| Total files across all sources | up to ~1,000 |
+| Largest single file | 50 GB |
+| Typical bulk transfer by one client | up to ~100 GB (a folder of ISOs) |
+
+At this scale the whole index fits in a few hundred KB of RAM, a full rescan is a
+millisecond-range directory walk, and directory streaming or on-disk indexes are unnecessary.
+
+## 2. Approaches considered
+
+| Approach | Trade-off | Verdict |
+|---|---|---|
+| **A. Single Go binary.** HTTP server plus background goroutines for rescan and hashing; small internal packages. | One process, one image, stdlib-only core. The serving process holds a writable cache volume. | **Chosen.** |
+| B. Server and a separate indexer container. | Server could run with zero writable volumes; costs two processes, IPC through files, and a more complex compose. | Rejected for v1; revisit if the cache volume becomes a concern. |
+| C. SQLite (FTS5) for index and hashes. | Rich queries; needs CGO or the pure-Go modernc port (a very large dependency). | Rejected: violates `CGO_ENABLED=0` and stdlib-first for 1,000 files. |
+
+## 3. Architecture
+
+```
+                    Internet
+                       │ HTTPS (h2/h3)
+              ┌────────▼────────┐
+              │  nginx (host OS)│  TLS, h2/h3, operator-managed
+              │                 │
+              └────────┬────────┘
+                       │ HTTP/1.1 → 127.0.0.1:5803 (published port)
+┌──────────────────────▼──────────────────────────────────────────┐
+│ safeftp serve                                                   │
+│                                                                 │
+│  router (own dispatcher, no ServeMux path cleaning)             │
+│   └─ middleware: recover → realip → access log → method filter  │
+│                  → security headers → per-route limits          │
+│                                                                 │
+│  /-/static/*   embedded fingerprinted assets (br/gzip/identity) │
+│  /-/search     HTML results      /-/api/search  JSON results    │
+│  /-/sums/...   SHA256SUMS(.minisig)              /-/healthz     │
+│  /*            tree: resolve → listing page | file download     │
+│                                                                 │
+│  resolve ── os.Root per source (opened once at startup)         │
+│  search  ── atomic.Pointer[Index], rebuilt by scanner           │
+│  integrity ─ hash cache (JSON in /var/cache/safeftp), hasher    │
+│  scanner ── one timer: walk roots, then hash new/changed files  │
+└─────────────────────────────────────────────────────────────────┘
+        │ read-only bind mounts (:ro)          │ rw named volume "cache"
+     /data/<...>                          /var/cache/safeftp
+```
+
+### 3.1 Process model and idle behaviour
+
+- Exactly **one periodic timer**: the scanner (default `rescan_interval: 10m`). Each tick
+  walks all roots (about 1,000 `lstat` calls), swaps the search index, and enqueues files whose
+  `(dev, ino, size, mtime)` changed. With nothing changed, a tick costs microseconds of
+  CPU and no data reads.
+- The hasher runs **only when its queue is non-empty**: one worker by default, throughput
+  capped (`hash.max_mb_per_s`, default 200), and while downloads are in flight it
+  drops to `hash.busy_mb_per_s` (default 25). Clients get priority on the disk, but the
+  hasher is never starved by continuous 100 GB transfers.
+- Rate-limiter state is evicted lazily on access (no sweeper goroutine).
+- No fsnotify. A filesystem watcher on bind mounts is unreliable and keeps kernel resources busy.
+- Go runtime: container-aware `GOMAXPROCS` (Go ≥ 1.25); compose sets `GOMEMLIMIT`
+  slightly under the container memory limit.
+- Expected idle footprint: ~10–20 MB RSS and ~0% CPU. The README publishes **measured**
+  figures and recommended hardware from the M7 benchmarks.
+
+### 3.2 URL space
+
+| Path | Meaning |
+|---|---|
+| `/` | Home: list of sections |
+| `/<section>/` | List of the section's sources (as directories) |
+| `/<section>/<source>/<rel>/` | Directory listing (trailing slash required) |
+| `/<section>/<source>/<rel>` | File download |
+| `/-/static/<name>.<hash>.<ext>` | Embedded assets |
+| `/-/search?q=&page=` | Search results (HTML) |
+| `/-/api/search?q=` | Search results (JSON, for live search) |
+| `/-/sums/<section>/<source>/<rel>/SHA256SUMS` | Checksums of the files directly in that directory |
+| `/-/sums/<section>/<source>/<rel>/SHA256SUMS.minisig` | Signature, when a key is configured |
+| `/-/healthz` | Liveness, `200 ok`, no details |
+
+**Deviation:** the brief has `/-/sums/<section>/<source>/<dir>`. Ending the URL in
+`/SHA256SUMS` makes `wget`/`curl -O` save the file under its conventional name and
+gives the signature a natural sibling URL.
+
+A directory requested without a trailing slash gets `301` to the slash form, but only
+after it has fully resolved. The `Location` is built from the validated segments,
+path-escaped and relative, never from `Host`.
+
+### 3.3 Path resolution (`internal/resolve`)
+
+This is the security core: a small package with tests written first, fuzz tests, and ≥ 90% coverage.
+
+1. The HTTP layer obtains the raw path with `resolve.RequestPath(r)`. It returns `r.URL.EscapedPath()`, but answers 404 when `r.URL.RawPath != ""` and differs from `EscapedPath()`: Go's fallback re-escapes the decoded `Path` without escaping `/`, which would turn `%2F` into a real separator. Never use `r.URL.Path`. Reject if longer than 12288 bytes (4096 decoded
+   bytes × 3 for percent-encoding); the decoded total (sum of segment lengths) must be ≤ 4096 bytes.
+2. Split on `/` **before** decoding, so `%2F` can never create a separator.
+3. Percent-decode each segment **exactly once** (`url.PathUnescape`). Decoded bytes are
+   never decoded again, so `%252e%252e` stays the literal `%2e%2e`.
+4. Reject a segment that:
+   - is empty (except the trailing one), `.` or `..`;
+   - contains `/`, `\`, NUL or any C0/C1 control character;
+   - is invalid UTF-8;
+   - is longer than 255 bytes;
+   - NFKC-normalises to `.` or `..` (fullwidth or one-dot-leader variants);
+   - is hidden: starts with `.` or matches a `hidden_patterns` glob, applied per segment. Matching is exact `path.Match` OR case-folded (Unicode full case folding) and NFC-normalised match, so case-insensitive or normalising filesystems (APFS, CIFS/SMB, ext4 casefold) cannot bypass it; over-hiding on case-sensitive filesystems is accepted. Known limit: negated classes (`[^…]`/`[!…]`) and `?` next to characters whose folding changes length (ß→ss) are not fold-sound; prefer literal and `*` patterns.
+5. Look up `section` and `source` in config maps; unknown is a 404.
+6. Walk the remaining segments with the source's `*os.Root`:
+   - `follow_symlinks: false` (default): `root.Lstat` **every prefix**; any symlink is a 404.
+     `os.Root` alone would still follow intermediate symlinks that stay inside the root.
+   - `follow_symlinks: true`: rely on `os.Root` containment; escaping links fail inside `os.Root`. A visible symlink to a hidden target (e.g. `pub -> .git`) IS served: the operator-created link is treated as intent.
+7. The final `Lstat` must be a regular file or a directory. Anything else (device,
+   FIFO, socket) is a 404 **before** any `open`, so a FIFO can never block a handler.
+8. Open with `O_RDONLY|O_NONBLOCK` (`O_NONBLOCK` as defence in depth for the
+   Lstat→open race), then `f.Stat()` and `os.SameFile` against the `Lstat` result. A mismatch is a 404.
+9. Every failure is the same typed `ErrNotFound`. The reason is logged at debug level
+   with escaped attributes and never reaches the response.
+
+Filenames that **exist on disk** but cannot be served safely are hidden from
+listings, search and sums, and logged once per scan:
+
+- names containing control characters (CR, LF, TAB, …);
+- names containing `\`;
+- names that are invalid UTF-8.
+
+Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
+(see 3.6 and 3.7).
+
+### 3.4 Listings (`internal/listing`)
+
+- `root.Open(dir)` → `ReadDir`, filtered with the same rules as the resolver: hidden,
+  unsafe names, non-regular files, symlinks when not following.
+- Sorted directories first, then case-insensitive name order. Paginated at `page_size`
+  (default 500) via `?page=N`; invalid `page` values are a 404.
+- Read on demand, no cache. At this scale that is cheaper than keeping a cache coherent.
+- Weak `ETag` = hash of (build id, language, entries' name/size/mtime/hash-known),
+  `Cache-Control: no-cache` so clients revalidate and get `304`.
+
+### 3.5 Downloads
+
+- `http.ServeContent(w, r, name, mtime, *os.File)`, so Linux uses `sendfile` and
+  Range/If-Range/HEAD/304/416 come from the stdlib.
+- `Content-Type: application/octet-stream` is set before `ServeContent`, which stops sniffing.
+- `Content-Disposition: attachment; filename="<ascii-fallback>"; filename*=UTF-8''<pct-encoded>`.
+  The fallback keeps `[A-Za-z0-9._ ()+-]` and replaces everything else with `_`.
+- **ETag (Deviation):** a strong ETag, always
+  `"<base64url(sha256(dev|ino|size|mtime_ns))[:22]>"`, which is stable for the file's
+  lifetime. The brief asked to switch to the content hash once known, but then the
+  ETag would change while a client is mid-download. That breaks `If-Range`, and a
+  50 GB transfer restarts from zero. The content hash goes in `Repr-Digest` instead.
+  Hashing the inode tuple avoids disclosing inode numbers.
+- `Repr-Digest: sha-256=:<base64>:` (RFC 9530) when the hash is known and still valid for the open file.
+- Range abuse: if `Range` contains more than `limits.max_ranges` (default 8) ranges,
+  or overlapping/unsorted ranges, the response is `416`. This happens before
+  `ServeContent`, which would otherwise accept up to its internal limits.
+- No compression, no `WriteTimeout`. Downloads are bounded by connection caps (3.8), not time.
+
+### 3.6 HTML UI (`internal/web`, `web/`)
+
+- `html/template` only, pages: home, listing, search, error (single generic 404/405 page).
+  Every template is parsed at startup from `embed.FS`; parse errors are fatal.
+- Filenames render inside `<bdi>` so bidi controls cannot reorder surrounding text;
+  `title` carries the full name (auto-escaped attribute context).
+- Copy-link uses `base_url` + escaped path. URLs never depend on the `Host` header.
+- Dates: `<time datetime="RFC3339">` plus a localized absolute string, formatted
+  server-side in `timezone` (default `UTC`; `time/tzdata` embedded).
+- i18n: `internal/i18n/{en,it}.json` embedded; language from config (`language: auto|en|it`)
+  or `Accept-Language` (header truncated to 256 bytes, matched with `golang.org/x/text/language`);
+  responses set `Vary: Accept-Language`.
+- Assets: `web/src/*.ts` (strict) and `web/src/app.css`, bundled by esbuild into
+  `web/dist/` with content-hash names, a `manifest.json`, and `.br`/`.gz` siblings
+  produced by Node's zlib at build time. Go embeds `web/dist`. Served with
+  `Cache-Control: public, max-age=31536000, immutable`, negotiated on `Accept-Encoding`,
+  `Vary: Accept-Encoding`.
+- Dynamic HTML is gzip-compressed in-process (stdlib) when accepted. Pages carry no secrets, so BREACH does not apply.
+- JS modules (all optional; the page is complete without them):
+  - `shortcuts.ts`: `/` focuses search unless focus is in a field.
+  - `copy-link.ts`: Clipboard API with feature detection. On failure it reveals a
+    pre-selected read-only input with the URL. Icon morph and "copied" tooltip last 1.5 s.
+  - `live-search.ts`: 150 ms debounce, `AbortController`, JSON results rendered with
+    `createElement`/`textContent` only.
+- **Trusted Types:** CSP adds `require-trusted-types-for 'script'; trusted-types 'none'`.
+  No code needs a sink, so no policy exists. Chromium and Safari ≥ 26 enforce it;
+  older WebKit ignores the directive harmlessly. Verified by Playwright on both engines.
+- Fonts: JetBrains Mono 400/500/700, subset to Basic Latin + Latin-1 Supplement +
+  Latin Extended-A + needed punctuation and arrows. Subsetting is done once by
+  `scripts/subset-fonts.sh` (pyftsubset) and the woff2 files are committed with
+  `web/fonts/OFL.txt`. `font-display: swap` plus metric-compatible fallback
+  (`size-adjust`) keeps CLS ≈ 0.
+- Motion: only `transform`/`opacity`, 120–200 ms ease-out; `@view-transition { navigation: auto; }`;
+  everything gated by `@media (prefers-reduced-motion: no-preference)`.
+
+### 3.7 Search (`internal/search`)
+
+Tests are written first; fuzz the query parser; coverage ≥ 90%.
+
+- **Index:** an immutable slice of `{section, source, relpath, name, size, mtime, folded}`,
+  swapped atomically by the scanner. Only served-eligible files are indexed (same
+  filters as listings).
+- **Folding:** per rune: NFD (`golang.org/x/text/unicode/norm`) → drop `Mn` marks →
+  `cases.Fold`. An offset table maps folded runes back to original runes, so highlight
+  spans are exact on the original name.
+- **Query:**
+  - trimmed;
+  - 2–100 runes, otherwise an empty result with a message, never an error code;
+  - control characters rejected;
+  - split on whitespace into at most 8 tokens;
+  - no regex or glob semantics. Every character is literal.
+- **Match:** every token is a substring of the folded relpath (AND). Results are capped
+  at 200, ordered by (section order, name match before path match, path), and grouped by section.
+- **Highlight:** the template receives `[]Segment{Text string; Hit bool}` and wraps
+  hits in `<mark>`. No HTML is produced in Go code.
+- **JSON:** `{"q":…, "total":…, "truncated":bool, "groups":[{"section":…, "items":[{"name":…, "path":…, "href":…, "size":…, "mtime":…, "segments":[…]}]}]}`.
+  Content type `application/json`, the same security headers, and
+  `Cache-Control: no-store`.
+
+### 3.8 HTTP hardening (`internal/server`)
+
+- `http.Server`:
+  - `ReadHeaderTimeout: 10s`, `ReadTimeout: 30s` (GET/HEAD have no body);
+  - `IdleTimeout: 120s`, `MaxHeaderBytes: 16 KiB`;
+  - no `WriteTimeout`.
+- HTML, search and sums handlers run under `http.TimeoutHandler` (default 10s).
+- Methods: `GET` and `HEAD` only; anything else gets `405` with `Allow: GET, HEAD` and the
+  generic body. Requests with a body (`Content-Length > 0` or chunked) are rejected with 405 as well.
+- Security headers on **every** response, downloads included:
+  - the CSP from the brief, plus Trusted Types;
+  - `X-Content-Type-Options`, `Referrer-Policy: no-referrer`;
+  - `Permissions-Policy`, with every feature disabled except `clipboard-write=(self)`;
+  - COOP and CORP `same-origin`;
+  - `Strict-Transport-Security: max-age=63072000; includeSubDomains` when `hsts: true`.
+- **Client IP:** the TCP peer, unless the peer is inside `trusted_proxies` (CIDRs). In that case the
+  client IP is the right-most `X-Forwarded-For` address that is not a trusted proxy.
+  Headers from untrusted peers are ignored.
+  **Deviation:** no `CF-Connecting-IP` support. If Cloudflare is ever put in front,
+  nginx's `real_ip_header` handles it and the app still sees a clean `X-Forwarded-For`.
+  This removes one header from the attack surface.
+- **Limits** (all configurable):
+  - `limits.downloads_per_ip: 16` (enough for `aria2c -x16`);
+  - `limits.downloads_total: 128`;
+  - `limits.html_rps: 10` with burst 20, token bucket per IP, for pages, search and sums;
+  - `limits.max_ranges: 8`;
+  - `page_size: 500`.
+  Exceeding a limit returns `429` with `Retry-After`.
+- **Logging:** `slog` JSON to stdout. Access log fields: time, method, escaped path,
+  status, bytes, duration, client IP (anonymised to /24 or /48 when `log.anonymize_ip: true`).
+  User input is only ever a structured attribute, never part of the message string.
+  No query strings for search unless `log.queries: true`.
+
+### 3.9 Integrity (`internal/integrity`)
+
+- **Cache:** `/var/cache/safeftp/hashes.json`, written via temp file + `fsync` + `rename`.
+  Entry key is `section/source/relpath`; the value is `{dev, ino, size, mtime_ns, sha256}`.
+  An entry is valid only if all four stat fields match the current file.
+  A mismatch triggers a rehash and a `WARN file changed` log with the old and new tuple.
+- **Hasher:**
+  - streams through `crypto/sha256` with a throughput cap;
+  - for large files it checkpoints the marshalled SHA-256 state
+    (`encoding.BinaryMarshaler`) every 1 GB, so a restart resumes a 50 GB hash instead of
+    restarting it.
+- **Sums:** `SHA256SUMS` contains files directly inside the directory, GNU format
+  `<hex>  <name>\n`. If any eligible file in that directory is not hashed yet, the
+  response is `503` with `Retry-After` and the HTML shows "checksums in progress",
+  never a partial list. (**Builder's call** made here: a partial list would let
+  `sha256sum -c` "pass" while skipping files.)
+- **minisign:** an unencrypted secret key (`minisign -G -W`) mounted as a Docker secret
+  (`/run/secrets/minisign.key`), path in `signing.key_file`. Signatures use the
+  prehashed `ED` format (BLAKE2b-512 → Ed25519) with a trusted comment containing
+  the directory URL and timestamp. They are generated on request (cheap) and cached
+  in memory per sums-content hash. The public key (`signing.public_key`, config) is shown in the
+  page footer and in the README.
+  CI verifies output with the real `minisign -V` binary.
+- `safeftp verify [--config …]`:
+  - re-hashes every eligible file;
+  - compares against the cache;
+  - prints differences;
+  - exits `1` on any mismatch.
+  Read-only by default; `--update` rewrites the cache.
+
+### 3.10 Configuration (`internal/config`)
+
+YAML, strict decoding (unknown keys are an error). Defaults are shown in the README reference.
+Validation is fail-fast with one clear line per error:
+
+- section and source names match `^[a-z0-9][a-z0-9_-]{0,63}$`;
+- no duplicates;
+- names cannot be `-` (the reserved prefix);
+- each path exists, is a directory, and is opened as `os.Root` at startup;
+- `base_url` is absolute `https://` (or `http://` with `allow_insecure_base_url: true`
+  for local testing) with no path, query or fragment;
+- CIDRs parse;
+- the cache dir is writable.
+
+**Writability probe:** `syscall.Access(path, W_OK)` on each root (no `x/sys` needed).
+If any root is writable, it logs `WARN`; with `strict: true` it exits.
+
+### 3.11 CLI (`cmd/safeftp`)
+
+`safeftp serve | verify | healthcheck | version`, stdlib `flag`. Default listen address
+`:5803`, the same port published on the host loopback and used as the nginx upstream.
+`healthcheck` sends `GET http://127.0.0.1:5803/-/healthz` with a 2 s timeout and exits 0 or 1.
+
+## 4. Dependencies
+
+### Go (runtime, compiled into the binary)
+
+| Module | Why the stdlib is not enough |
+|---|---|
+| `go.yaml.in/yaml/v3` | The stdlib has no YAML parser; YAML is required for inline `configs:` in compose. |
+| `golang.org/x/text` | Unicode NFD and case folding for accent-insensitive search; `Accept-Language` matching. |
+| `golang.org/x/crypto` (`blake2b` only) | BLAKE2b-512 is required by the minisign prehashed signature format. |
+
+### Go tools (separate `tools/go.mod`, never linked into the binary)
+
+`gofumpt`, `golangci-lint`, `govulncheck`, via `go tool`.
+
+### Frontend (devDependencies only, nothing shipped from npm)
+
+`esbuild`, `typescript`, `@biomejs/biome`, `@playwright/test`, `@axe-core/playwright`,
+`html-validate`, `@lhci/cli`. Lockfile committed; `npm ci --ignore-scripts` in CI.
+
+### Images
+
+- `node:<lts>-alpine` and `golang:1.27` are build stages only.
+- `gcr.io/distroless/static:nonroot` is the runtime.
+
+All images are pinned by digest and kept current by Dependabot.
+
+## 5. Repository layout
+
+```
+.
+├── cmd/safeftp/                 main, subcommands
+├── internal/
+│   ├── config/                  load, defaults, validate
+│   ├── resolve/                 URL → os.Root file   (fuzz, ≥90% cov)
+│   ├── listing/                 directory views, filters, pagination
+│   ├── search/                  fold, index, query   (fuzz, ≥90% cov)
+│   ├── integrity/               hash cache, hasher, sums, minisign
+│   ├── scanner/                 periodic walk, feeds search + integrity
+│   ├── server/                  router, handlers, middleware, limits, realip
+│   ├── web/                     templates, embed of web/dist, asset manifest
+│   └── i18n/                    en.json, it.json
+├── web/
+│   ├── src/                     *.ts, app.css
+│   ├── fonts/                   JetBrains Mono subsets (woff2) + OFL.txt
+│   ├── build.mjs                esbuild + fingerprint + br/gzip
+│   └── dist/                    build output (gitignored, except .keep)
+├── test/
+│   ├── attack/                  >50-case malicious corpus, httptest integration
+│   ├── e2e/                     Playwright (chromium, webkit), axe, html-validate
+│   └── load/                    oha scripts, fixture generator
+├── examples/                    nginx.conf.example, config.yaml.example
+├── scripts/                     subset-fonts.sh, coverage-gate.sh
+├── tools/go.mod                 dev tools
+├── docs/                        architecture.md, threat-model.md
+├── .github/
+│   ├── workflows/               ci, codeql, scorecard, dependency-review, release
+│   ├── dependabot.yml
+│   └── ISSUE_TEMPLATE/, PULL_REQUEST_TEMPLATE.md
+├── compose.yaml                 ready to use (fictitious paths), app only
+├── Dockerfile  .dockerignore  .gitignore  .editorconfig
+├── .golangci.yml  biome.json  tsconfig.json  package.json  package-lock.json
+├── .pre-commit-config.yaml  .gitleaks.toml  .hadolint.yaml  lighthouserc.json
+├── Makefile
+├── README.md  SECURITY.md  CONTRIBUTING.md  CODE_OF_CONDUCT.md  CHANGELOG.md
+└── LICENSE  NOTICE
+```
+
+Go module path: `github.com/saddemu/safeftp`. Image: `ghcr.io/saddemu/safeftp`. These
+identify the public repository and are the only owner-specific strings allowed in the repo.
+
+## 6. Container and compose
+
+- **Dockerfile:**
+  1. `web` stage: `npm ci --ignore-scripts && node web/build.mjs`.
+  2. `build` stage: `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" ./cmd/safeftp`,
+     with `SOURCE_DATE_EPOCH` set for reproducibility.
+  3. Runtime: distroless static nonroot; `USER 65532:65532`; `HEALTHCHECK` with `safeftp healthcheck`.
+- **compose.yaml:**
+  - `read_only: true`, `user: "65532:65532"`, `cap_drop: [ALL]`;
+  - `security_opt: [no-new-privileges:true]`;
+  - `tmpfs: /tmp:size=8m`;
+  - `pids_limit: 64`, `mem_limit: 128m`, `cpus: 1.0`, `GOMEMLIMIT=100MiB`;
+  - data mounts `:ro`;
+  - named volume `cache`;
+  - `ports: ["127.0.0.1:5803:5803"]`;
+  - healthcheck.
+- **No bundled TLS proxy (Deviation).** The brief's Caddy `tls` profile is dropped;
+  the operator runs nginx on the host.
+  - nginx connects to `127.0.0.1:5803`. Docker's userland proxy makes that connection
+    reach the app from the compose network gateway, not from 127.0.0.1. The compose network
+    therefore has a fixed private subnet, and the example config trusts only that
+    gateway address in `trusted_proxies`.
+  - `examples/nginx.conf.example` covers:
+    - TLS, `http2`, optional `http3`, and the HTTP→HTTPS redirect;
+    - `limit_except GET HEAD { deny all; }`;
+    - `proxy_buffering off` and `proxy_max_temp_file_size 0`, so 50 GB files are
+      never spooled to nginx temp files;
+    - Range and `If-Range` pass-through;
+    - long `proxy_read_timeout` and `send_timeout` for slow, long transfers;
+    - `proxy_set_header X-Forwarded-For $remote_addr`, which overwrites the header
+      instead of appending to it;
+    - `gzip off` for file paths;
+    - an upstream keepalive pool;
+    - a commented `real_ip_header CF-Connecting-IP` block for anyone behind Cloudflare.
+
+    HSTS is emitted by the app (`hsts: true`), not duplicated in nginx.
+- The uid 65532 must be able to read the host data. The README documents the
+  options: world-readable files, or a group added with `group_add`.
+
+## 7. CI/CD and supply chain (`.github/workflows`)
+
+Every workflow:
+- starts from top-level `permissions: {}`, with per-job minimal grants;
+- pins every action by full commit SHA, with a version comment;
+- runs `step-security/harden-runner` in audit mode.
+
+| Workflow | Trigger | Jobs |
+|---|---|---|
+| `ci.yml` | push, pull_request | **go**: gofumpt check, golangci-lint, `go test -race -coverprofile`, coverage gate (resolve and search ≥ 90%), fuzz 30 s per target, govulncheck. **web**: `npm ci --ignore-scripts`, biome ci, `tsc --noEmit`, build. **e2e**: Playwright chromium and webkit, axe, html-validate, Lighthouse CI (a11y and best-practices ≥ 95). **container**: hadolint, `docker build` (no push), Trivy image and fs (fails on HIGH/CRITICAL), compose smoke test, `nginx -t` on `examples/nginx.conf.example` in a pinned `nginx` container (self-signed test cert). **secrets**: gitleaks over full history (pinned binary, checksum-verified). **minisign**: sign fixture, verify with the real `minisign -V`. |
+| `codeql.yml` | push, PR, weekly | CodeQL `go` and `javascript-typescript` |
+| `scorecard.yml` | push to main, weekly | OpenSSF Scorecard, SARIF to code scanning, publish results |
+| `dependency-review.yml` | pull_request | fail on vulnerable or disallowed-license dependencies |
+| `release.yml` | tag `v*` | runs in the `release` environment, which needs the owner's manual approval before anything is pushed; buildx multi-arch (amd64 and arm64), push to GHCR, cosign keyless sign, syft SBOM attestation, `actions/attest-build-provenance` |
+
+- **Dependabot** (native, no third-party app): gomod (root and tools), npm,
+  docker, github-actions; weekly, grouped minor/patch. Picked over Renovate.
+- **pre-commit:** gofumpt, golangci-lint (fast set), biome, gitleaks
+  `protect --staged`, hadolint, end-of-file and trailing-whitespace fixers.
+- **Makefile targets:** `fmt lint test fuzz e2e scan build image bench web clean`.
+
+Repository settings the owner enables on GitHub (documented in CONTRIBUTING; I cannot change them):
+- branch protection or ruleset on `main` with required checks;
+- private vulnerability reporting;
+- secret scanning with push protection;
+- Dependabot alerts.
+
+## 8. Testing strategy
+
+- **Unit tests first** for `resolve` and `search`, written before the implementation.
+- **Fuzz:**
+  - `FuzzResolve` asserts that any accepted path resolves strictly under the root and
+    contains no rejected segment;
+  - `FuzzParseQuery` asserts no panic and the length/token invariants.
+- **Attack corpus** (`test/attack`): a table of more than 50 cases run against an
+  `httptest.Server` with a fixture tree that contains:
+  - a symlink out of the root;
+  - a dotfile and a FIFO (created in the test);
+  - a `/dev`-backed source to exercise device files;
+  - files named with `"`, CRLF, `<script>`, and bidi controls.
+
+  Every case asserts the status, and that the body contains no byte of a sentinel file
+  placed outside the root. Header cases (spoofed `Host`/`X-Forwarded-*`/`CF-Connecting-IP`
+  from untrusted and trusted peers,
+  oversized headers, many ranges) assert headers too.
+- **e2e:** navigation, download plus Range resume, copy link (with permission granted and
+  denied), search with and without JS, keyboard-only, reduced motion, axe with zero violations.
+- **Bench:** Go benchmarks for resolve and search; `test/load` with `oha` against a
+  multi-GB file to show throughput near link saturation; idle RSS/CPU sampling for the
+  README hardware table.
+
+## 9. Milestones
+
+Each ends with `make lint test scan` (plus e2e from M3), a report, and a list of proposed
+commit titles. **The maintainer commits; the implementer never runs `git commit` or `git push`.**
+
+| # | Content |
+|---|---|
+| M0 | Repo hygiene: gitignore/dockerignore, editorconfig, Makefile, tools module, lint configs, pre-commit, gitleaks, CI/CodeQL/Scorecard/dependency-review workflows, Dependabot, SECURITY/CONTRIBUTING/CoC/CHANGELOG/NOTICE, README skeleton |
+| M1 | `config` + `resolve`: tests first, then fuzz and implementation |
+| M2 | `server` core: router, middleware, limits, real IP, listing, downloads, attack corpus |
+| M3 | UI: templates, CSS, fonts, i18n, TS (shortcuts, copy-link), a11y, Playwright, Lighthouse |
+| M4 | `search`: tests first, index, scanner, HTML and JSON, live search |
+| M5 | `integrity`: cache, hasher with checkpoints, sums, Repr-Digest, minisign, `verify` |
+| M6 | Dockerfile, compose, `nginx.conf.example`, Trivy/hadolint, release workflow |
+| M7 | Benchmarks, idle measurements, README (config reference, client usage, verification, security model, **recommended hardware**), final external-style security review |
+
+## 10. Left to the builder
+
+- Exact visual details within the brief's tokens, and the SVG icon paths.
+- Internal type names and package-private structure.
+- Exact JSON field names beyond those listed in 3.7, provided the client and tests agree.
+- Default numbers not fixed above may be tuned after benchmarks, with the README updated.

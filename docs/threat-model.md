@@ -1,0 +1,156 @@
+# SafeFTP — Threat model
+
+Status: **approved**. Companion to [`architecture.md`](architecture.md).
+Section numbers like §3.3 refer to that document.
+
+## 1. System summary
+
+A read-only HTTP file server, reachable by anyone on the Internet through the operator's
+nginx on the host OS, which terminates TLS and proxies to the app on `127.0.0.1:5803`.
+It serves files from read-only bind mounts, exposes per-directory SHA-256 sums with an
+optional minisign signature, and has no accounts, uploads or admin interface.
+
+## 2. Assets
+
+| ID | Asset | Property to protect |
+|---|---|---|
+| A1 | Host filesystem outside the configured roots | Confidentiality: never read or disclosed |
+| A2 | Host layout: real paths, mount points, usernames | Confidentiality: never disclosed |
+| A3 | Served files | Integrity: what the client gets is what is on disk |
+| A4 | Published checksums and signatures | Integrity and authenticity |
+| A5 | minisign secret key | Confidentiality |
+| A6 | Service availability and host resources (CPU, disk I/O, bandwidth, RAM) | Availability |
+| A7 | Visitors' browsers | No XSS, clickjacking or content sniffing via served names |
+| A8 | Visitors' privacy (IP addresses in logs) | Minimisation |
+| A9 | Source repository, CI and published image | Integrity of the supply chain; no personal data |
+
+## 3. Adversaries
+
+| ID | Adversary | Capabilities | Out of scope |
+|---|---|---|---|
+| T1 | Anonymous remote user | Arbitrary HTTP requests: paths, methods, headers, query strings | — |
+| T2 | Abusive client or botnet | High request rates, many connections, slow reads | Volumetric network DDoS (an upstream/CDN concern) |
+| T3 | Network attacker between client and nginx | Read and modify traffic | — |
+| T4 | Hostile file name | Someone able to place files in a served directory (operator mistake, synced folder) | Malicious *content* of files: SafeFTP serves bytes, it does not vouch for them |
+| T5 | Attacker who has compromised the server or container | Can change files, cache and responses | Protecting downloads from them is only possible with an offline signing key |
+| T6 | Supply-chain attacker | Compromised dependency, action, or base image | — |
+| T7 | Contributor or maintainer mistake | Commits secrets or personal data | — |
+
+## 4. Attack surfaces
+
+| ID | Surface | Input |
+|---|---|---|
+| S1 | URL path | Raw path bytes, percent-encoding, Unicode |
+| S2 | Query string | `q`, `page` |
+| S3 | Request headers | `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, `Range`, `If-Range`, `If-None-Match`, `Accept-Language`, `Accept-Encoding`, header size |
+| S4 | HTTP method and body | Non-GET/HEAD methods, request bodies |
+| S5 | Filesystem content | File names, symlinks, special files, file changes during a transfer |
+| S6 | Config file and secrets | YAML, minisign key file |
+| S7 | Cache volume | `hashes.json` read at startup |
+| S8 | Client-side JS | JSON search results, clipboard |
+| S9 | Build and release pipeline | Workflows, dependencies, images |
+| S10 | Logs | Values derived from user input |
+
+## 5. Threats and mitigations
+
+### 5.1 Path traversal and file disclosure (T1 → A1, A2; S1, S5)
+
+| Threat | Mitigation | Test |
+|---|---|---|
+| `..`, `.`, absolute paths, `%2e%2e`, `%2f`, double encoding, mixed case, overlong UTF-8, fullwidth or one-dot-leader dots | Obtain the raw path with `resolve.RequestPath` (404 on a `RawPath` mismatch); split it before decoding; decode once; reject `.`/`..`, NFKC-equivalents, `/`, `\`, NUL, controls, invalid UTF-8, segments over 255 bytes, paths over 4096 bytes. All failures are an identical 404 (§3.3). | Unit tests, fuzz, attack corpus |
+| Symlink out of the root | All file access goes through `os.Root`, which never escapes. With `follow_symlinks: false`, every prefix is `Lstat`ed and symlinks are refused. | Attack corpus, both settings |
+| Symlink inside the root when following is disabled | Per-prefix `Lstat` (`os.Root` alone would follow it) | Unit test |
+| Swap of a directory for a symlink between check and open (TOCTOU) | `os.Root` still bounds the open to the root. `os.SameFile` compares the checked and the opened inode. Mounts are `:ro` and the attacker needs filesystem write access. | Residual (R1) |
+| Device, FIFO or socket | Rejected on `Lstat` before `open`; `O_NONBLOCK` on open | Attack corpus (FIFO created in the test, `/dev` source) |
+| Dotfiles and `hidden_patterns` | Rejected per segment, by exact match and by case-folded + NFC-normalised match (so APFS, SMB and casefold filesystems cannot bypass); filtered from listings, search and sums | Attack corpus |
+| Host path disclosure | URLs use section/source names only. Error bodies are generic. Paths and errors are logged, never rendered. Config paths are never sent to templates. | Attack corpus asserts that no response contains `/data` or the fixture root |
+| ServeMux path cleaning that turns `..` into a redirect revealing structure | Own top-level dispatcher; no `ServeMux` on the tree | Attack corpus: `..` gives 404, not 301 |
+
+### 5.2 Injection into HTML, headers and sums (T4 → A7; S5, S8)
+
+| Threat | Mitigation | Test |
+|---|---|---|
+| XSS via file name (`<script>`, `"`, `'`) | `html/template` contextual escaping everywhere. Client code uses `textContent`/`createElement` only, with no `innerHTML`. CSP without inline script or style, plus Trusted Types `'none'`. | Attack corpus (HTML body), e2e with a hostile fixture name |
+| Header injection via `Content-Disposition` | Names with CR/LF or other controls are not served at all. `filename*` is percent-encoded and the ASCII fallback is whitelisted. | Attack corpus (header assertions) |
+| Bidi spoofing (`invoice‮exe.pdf`) | Names render inside `<bdi>`. Content-Disposition is percent-encoded, so clients see the escaped form. | Attack corpus, e2e |
+| Line injection into `SHA256SUMS` | Names with control characters or `\` are excluded from sums (and from serving), so each line is unambiguous | Unit test |
+| Clickjacking | `frame-ancestors 'none'` | Header test |
+| MIME sniffing or inline rendering of a served HTML/SVG file | `application/octet-stream`, `attachment`, `nosniff`, CORP `same-origin` | Attack corpus |
+
+### 5.3 Header and protocol abuse (T1, T2; S3, S4)
+
+| Threat | Mitigation |
+|---|---|
+| Spoofed `X-Forwarded-For` / `CF-Connecting-IP` to dodge rate limits or poison logs | XFF honoured only from peers in `trusted_proxies` (the compose gateway in front of nginx), parsed right-to-left skipping trusted hops. The nginx example overwrites XFF with `$remote_addr`. `CF-Connecting-IP` is ignored by the app. |
+| Spoofed `Host` to poison absolute links | Absolute URLs come only from `base_url`. `Host` is never used. |
+| Methods other than GET/HEAD, request bodies, WebDAV verbs | 405 with `Allow: GET, HEAD`; bodies rejected |
+| Many or overlapping ranges (amplification) | More than `max_ranges`, or overlapping/unsorted ranges, gives 416 before `ServeContent` |
+| Oversized headers, slow headers (Slowloris) | `MaxHeaderBytes 16 KiB`, `ReadHeaderTimeout 10s`, `ReadTimeout 30s` |
+| Huge `Accept-Language` / `q` | Truncated or rejected (`q` limited to 100 runes and 8 tokens) |
+
+### 5.4 Denial of service (T2 → A6)
+
+| Threat | Mitigation | Residual |
+|---|---|---|
+| Request floods on HTML, search and sums | Per-IP token bucket, `TimeoutHandler`, small in-memory index | Distributed floods: nginx `limit_req`/`limit_conn` or a CDN (R2) |
+| Connection exhaustion with many downloads | `downloads_per_ip` (16) and `downloads_total` (128), 429 + `Retry-After` | — |
+| Slow-read clients holding download slots | Slot caps bound the damage. nginx `send_timeout` drops stalled clients, which releases the upstream connection. TCP keepalive. | No per-connection progress watchdog, because wrapping the file would disable `sendfile` (R3) |
+| Search CPU | 1,000-entry index; substring match is O(n·tokens); 200-result cap | — |
+| Hasher starving clients of disk | One worker, throughput cap, reduced further while downloads are in flight | — |
+| Rate-limiter map growth | Bounded map with lazy eviction of idle entries | — |
+
+### 5.5 Integrity of downloads (T3, T5 → A3, A4)
+
+| Threat | Mitigation |
+|---|---|
+| Tampering or sniffing in transit | HTTPS terminated by nginx; HSTS from the app; plain HTTP is published only on 127.0.0.1. The README explains why it must not be exposed. |
+| Corruption on disk or in transit | SHA-256 in `SHA256SUMS` and `Repr-Digest`; the cache is invalidated on any stat change, and the change is logged; `verify` can run from cron |
+| Partial `SHA256SUMS` making `sha256sum -c` silently skip files | Return 503 until every file in the directory is hashed |
+| Server compromise (T5) altering files *and* sums | Only an offline-verifiable **minisign** signature helps. The README states this, and recommends keeping the signing key off the box and pre-signing when T5 matters (R4). |
+| Poisoned `hashes.json` in the cache volume | The cache only *saves work*. An entry is trusted only if dev/ino/size/mtime match. `verify` re-hashes from scratch. Anyone able to write the volume is already T5. |
+
+### 5.6 Secrets and personal data (T6, T7 → A5, A9)
+
+| Threat | Mitigation |
+|---|---|
+| minisign key in the repo or image | Docker secret only; `.gitignore` / `.dockerignore` exclude `*.key`, `secrets/`, `.env`; gitleaks pre-commit and in CI over full history |
+| Operator data in examples, screenshots or docs | Only `files.example.com`, `/srv/...`, `/mnt/data/...`; `*.example` configs; fictitious screenshot; gitleaks custom rules for local paths |
+| IP addresses in logs | Optional /24 and /48 anonymisation; search queries not logged by default |
+
+### 5.7 Supply chain (T6 → A9)
+
+| Threat | Mitigation |
+|---|---|
+| Malicious or vulnerable Go module | Three runtime deps (all `golang.org/x` or the YAML maintainers' module); govulncheck; Dependabot; dependency review on PRs |
+| Malicious npm package executing at install | npm is dev-only, nothing is shipped; `npm ci --ignore-scripts`; lockfile committed; Playwright browsers installed via its CLI |
+| Compromised GitHub Action | Actions pinned by SHA; `permissions: {}` by default; harden-runner; Scorecard |
+| Tampered image | Built only in CI on tags; cosign keyless signature; SBOM and provenance attestations; reproducible flags; distroless base pinned by digest |
+| Base-image CVEs | Trivy fails CI on HIGH/CRITICAL; Dependabot bumps digests |
+
+### 5.8 Container escape and blast radius (T5)
+
+Run as non-root `65532` with `cap_drop: ALL`, `no-new-privileges`, a read-only root
+filesystem, `:ro` data mounts, one small writable volume, `pids_limit`, and memory and
+CPU limits. The image is distroless and has no shell. A compromised process can read
+the served data (already public), write the hash cache, and use network egress.
+Restricting egress is left to the operator (R5).
+
+## 6. Residual risks
+
+| ID | Risk | Proposed mitigation |
+|---|---|---|
+| R1 | Lstat→open race inside a root when `follow_symlinks: false` | Needs write access to the served tree. `os.Root` still bounds it. Accept and document. |
+| R2 | Distributed L7 floods exceed per-IP limits | nginx `limit_req`/`limit_conn` (commented in the example), or a CDN in front; documented in README |
+| R3 | Slow-read clients occupy download slots until nginx `send_timeout` | Caps plus nginx timeouts; revisit if abuse is observed |
+| R4 | A compromised host can re-sign with an online key | Offline pre-signing workflow documented as the high-assurance option |
+| R5 | Container has network egress | A published port is incompatible with an `internal: true` network. Document a host firewall rule (DOCKER-USER chain) that drops egress from the compose subnet. |
+| R6 | Files themselves may be malicious (for example a trojaned ISO) | Out of scope; signatures prove origin, not safety |
+| R7 | `follow_symlinks: true` lets an operator-created link expose a hidden name or subtree (e.g. `pub -> .git`) | Default is false; README warning (M7); operators audit links |
+| R8 | Folded hidden matching is not sound for negated classes / `?` with length-changing folds | Documented; prefer literal and `*` patterns; validation in M2 |
+
+## 7. Review checklist (final milestone)
+
+The final external-style review walks this document top to bottom and confirms:
+- each mitigation is implemented;
+- each mitigation is tested;
+- each residual risk is still accurate.
