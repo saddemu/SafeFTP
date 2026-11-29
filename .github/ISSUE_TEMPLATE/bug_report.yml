@@ -1,0 +1,31 @@
+name: Bug report
+description: Report something that does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use the private
+        vulnerability reporting form in the Security tab instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `safeftp version`, or the image tag or digest.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration (redacted)
+      description: Remove hostnames, paths and anything private. Use example values.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true

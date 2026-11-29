@@ -1,0 +1,43 @@
+# Claude Code and agent skill files (local only, never published)
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.superpowers/
+docs/superpowers/
+docs/BRIEF.md
+
+# Secrets and key material
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.minisign
+*.minisig.key
+secrets/
+/config.yaml
+/compose.override.yaml
+
+# Build and test output
+coverage.out
+bin/
+/dist/
+node_modules/
+.cache/
+*.test
+*.prof
+/tmp/
+playwright-report/
+test-results/
+.lighthouseci/
+testdata/fuzz-crashers/
+
+# Frontend build output (placeholder kept so go:embed works on a fresh clone)
+web/dist/*
+!web/dist/.keep
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
