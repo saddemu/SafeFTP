@@ -22,6 +22,11 @@ updates:
     groups:
       gomod-tools-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # Indirect dep of gitleaks (via mholt/archives v0.1.2). rardecode v2.2.0 drops
+      # WriteTo from its readers and breaks the gitleaks build. Remove this entry
+      # once gitleaks ships with a compatible mholt/archives.
+      - dependency-name: github.com/nwaples/rardecode/v2
   - package-ecosystem: gomod
     directory: /tools/golangci
     schedule:
