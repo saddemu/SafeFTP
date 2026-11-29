@@ -1,0 +1,73 @@
+# SafeFTP example configuration. Copy to config.yaml and adjust.
+# Unknown keys are an error. Only site_name, base_url and sections are required.
+
+site_name: "Example Files"
+
+# Public origin of the service: scheme and host only, no path.
+# https is required unless allow_insecure_base_url is true (local testing only).
+base_url: "https://files.example.com"
+allow_insecure_base_url: false
+
+listen: ":5803"
+language: auto   # auto | en | it
+timezone: UTC
+
+# Each section is a top-level folder in the URL space; each source is a
+# directory mounted below it. Names match ^[a-z0-9][a-z0-9_-]{0,63}$.
+# Mount sources read-only: a writable root logs a warning (exit with strict: true).
+sections:
+  - name: iso
+    sources:
+      - name: linux
+        path: /data/iso/linux
+      - name: windows
+        path: /data/iso/windows
+  - name: media
+    sources:
+      - name: film
+        path: /data/media/film
+      - name: tvseries
+        path: /data/media/tvseries
+  - name: documenti
+    sources:
+      - name: pubblici
+        path: /data/documenti/pubblici
+
+# Entries matching these glob patterns are hidden from listings and downloads.
+hidden_patterns: [".*", "*.part", "Thumbs.db"]
+follow_symlinks: false
+strict: false
+
+# Reverse proxies whose X-Forwarded-For header is trusted (CIDR list).
+trusted_proxies: ["172.30.53.1/32"]
+hsts: true
+
+# Cache for hashes and the search index; must be writable.
+cache_dir: /var/cache/safeftp
+rescan_interval: 10m   # minimum 30s
+page_size: 500         # 1..5000
+
+# Abuse limits.
+limits:
+  downloads_per_ip: 16
+  downloads_total: 128
+  html_rps: 10
+  html_burst: 20
+  max_ranges: 8
+  handler_timeout: 10s
+
+# Checksum computation: throttled so it never starves downloads.
+hash:
+  workers: 1
+  max_mb_per_s: 200
+  busy_mb_per_s: 25
+
+# Optional signing of checksum manifests.
+signing:
+  key_file: ""
+  public_key: ""
+
+log:
+  level: info   # debug | info | warn | error
+  anonymize_ip: false
+  queries: false
