@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -278,6 +279,114 @@ func TestParseExplicitZeroRejected(t *testing.T) {
 			_, err := Parse(strings.NewReader(minimalYAML + r.yaml))
 			if err == nil || !strings.Contains(err.Error(), r.field) {
 				t.Fatalf("err = %v, want mention of %s", err, r.field)
+			}
+		})
+	}
+}
+
+func TestParseEdgeCases(t *testing.T) {
+	rows := []struct {
+		name, extra, wantErr string
+	}{
+		{"nested unknown key", "limits: {foo: 1}\n", "foo"},
+		{"duplicate key", "page_size: 5\npage_size: 6\n", "page_size"},
+		{"bare int duration", "rescan_interval: 10\n", "time.Duration"},
+		{"negative handler_timeout", "limits: {handler_timeout: -5s}\n", "handler_timeout"},
+		{"empty listen", "listen: \"\"\n", "listen"},
+		{"empty language", "language: \"\"\n", "language"},
+		{"empty timezone", "timezone: \"\"\n", "timezone"},
+		{"empty cache_dir", "cache_dir: \"\"\n", "cache_dir"},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			_, err := Parse(strings.NewReader(minimalYAML + r.extra))
+			if err == nil || !strings.Contains(err.Error(), r.wantErr) {
+				t.Fatalf("err = %v, want mention of %q", err, r.wantErr)
+			}
+		})
+	}
+	t.Run("partial nested override", func(t *testing.T) {
+		c, err := Parse(strings.NewReader(minimalYAML + "limits: {max_ranges: 4}\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := defaultConfig().Limits
+		want.MaxRanges = 4
+		if c.Limits != want {
+			t.Fatalf("limits = %+v, want %+v", c.Limits, want)
+		}
+	})
+}
+
+func TestParseBaseURLNormalisation(t *testing.T) {
+	ok := []struct{ in, want string }{
+		{"https://Files.Example.COM", "https://files.example.com"},
+		{"HTTPS://files.example.com", "https://files.example.com"},
+		{"https://files.example.com:443", "https://files.example.com"},
+		{"https://files.example.com:8443", "https://files.example.com:8443"},
+		{"https://[2001:db8::1]", "https://[2001:db8::1]"},
+		{"https://[2001:DB8::A]", "https://[2001:db8::a]"},
+		{"https://[2001:db8::1]:443", "https://[2001:db8::1]"},
+		{"https://files.example.com:80", "https://files.example.com:80"},
+		{"https://files.example.com/", "https://files.example.com"},
+		{"https://files.example.com:0443", "https://files.example.com"},
+		{"https://files.example.com:00443", "https://files.example.com"},
+		{"https://files.example.com:08443", "https://files.example.com:8443"},
+		{"https://files.example.com:", "https://files.example.com"},
+		{"https://files.example.com.", "https://files.example.com"},
+		{"https://xn--mnchen-3ya.example", "https://xn--mnchen-3ya.example"},
+	}
+	for _, r := range ok {
+		t.Run(r.in, func(t *testing.T) {
+			y := strings.Replace(minimalYAML, "https://files.example.com", r.in, 1)
+			c, err := Parse(strings.NewReader(y))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.BaseURL != r.want {
+				t.Fatalf("base_url = %q, want %q", c.BaseURL, r.want)
+			}
+		})
+	}
+	t.Run("http default port", func(t *testing.T) {
+		y := strings.Replace(minimalYAML, "https://files.example.com\"", "HTTP://Files.Example.com:80\"\nallow_insecure_base_url: true", 1)
+		c, err := Parse(strings.NewReader(y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.BaseURL != "http://files.example.com" {
+			t.Fatalf("base_url = %q", c.BaseURL)
+		}
+	})
+	bad := []string{
+		"https://u:p@files.example.com",
+		"https://files.example.com:0",
+		"https://files.example.com:65536",
+		"https://m\u00fcnchen.example",
+		"https://\uff26\uff29\uff2c\uff25\uff33.example.com",
+		"https://m%C3%BCnchen.example",
+		"https://files%2eexample.com",
+		" https://files.example.com",
+		"https://files.example.com ",
+		"https://files .example.com",
+		"https://files.example.com\t",
+		"https://files.example.com\n",
+		"https://[fe80::1%25eth0]",
+	}
+	for _, in := range bad {
+		t.Run(fmt.Sprintf("reject %q", in), func(t *testing.T) {
+			y := strings.Replace(minimalYAML, "https://files.example.com", in, 1)
+			if _, err := Parse(strings.NewReader(y)); err == nil {
+				t.Fatal("want error")
+			}
+		})
+	}
+	for _, in := range []string{"https://files.example.com?", "https://files.example.com#", "https://files.example.com/?", "https://files.example.com/#"} {
+		t.Run("reject "+in, func(t *testing.T) {
+			y := strings.Replace(minimalYAML, "https://files.example.com", in, 1)
+			_, err := Parse(strings.NewReader(y))
+			if err == nil || !strings.Contains(err.Error(), "base_url must be an origin") {
+				t.Fatalf("err = %v", err)
 			}
 		})
 	}

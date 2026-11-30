@@ -699,6 +699,36 @@ func TestNewErrors(t *testing.T) {
 			secs:     []config.Section{{Name: "..", Sources: []config.Source{{Name: "a", Path: good}}}},
 			contains: "section",
 		},
+		"negated class caret": {
+			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: "linux", Path: good}}}},
+			hidden:   []string{"[^a-z]*"},
+			contains: "negated character class",
+		},
+		"escaped backslash then negated class": {
+			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: "linux", Path: good}}}},
+			hidden:   []string{`\\[^x]`},
+			contains: "negated character class",
+		},
+		"negated class bang": {
+			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: "linux", Path: good}}}},
+			hidden:   []string{"[!x]"},
+			contains: "negated character class",
+		},
+		"question mark with length-changing fold": {
+			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: "linux", Path: good}}}},
+			hidden:   []string{"straße?"},
+			contains: `"?" with length-changing case folding`,
+		},
+		"hidden section name": {
+			secs:     []config.Section{{Name: "private", Sources: []config.Source{{Name: "a", Path: good}}}},
+			hidden:   []string{"priv*"},
+			contains: `section "private": name matches a hidden pattern`,
+		},
+		"hidden source name by pattern": {
+			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: "Secret", Path: good}}}},
+			hidden:   []string{"secret"},
+			contains: `source "Secret" in section "iso": name matches a hidden pattern`,
+		},
 		"hidden source name": {
 			secs:     []config.Section{{Name: "iso", Sources: []config.Source{{Name: ".a", Path: good}}}},
 			contains: "source",
@@ -734,5 +764,18 @@ func TestResolveAfterClose(t *testing.T) {
 	// After Close the roots are unusable; Resolve must still fail closed.
 	if _, err := r.Resolve("/iso/linux/a.iso"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Resolve after Close = %v", err)
+	}
+}
+
+func TestNewAcceptsFoldSoundPatterns(t *testing.T) {
+	good := t.TempDir()
+	secs := []config.Section{{Name: "iso", Sources: []config.Source{{Name: "linux", Path: good}}}}
+	for _, p := range []string{"stra?e", "?.db", "straße*", `\[^x]`, "[a-c]x*", `[\^]`} {
+		r, err := New(secs, Options{HiddenPatterns: []string{p}})
+		if err != nil {
+			t.Errorf("pattern %q: %v", p, err)
+			continue
+		}
+		_ = r.Close()
 	}
 }

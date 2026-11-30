@@ -1,0 +1,142 @@
+package server
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/resolve"
+	"github.com/saddemu/safeftp/internal/web"
+)
+
+// healthzPath is the liveness endpoint; it is exempt from the rate limit.
+const healthzPath = "/-/healthz"
+
+// Options configures New.
+type Options struct {
+	Config   *config.Config
+	Resolver *resolve.Resolver
+	Logger   *slog.Logger // nil means slog.Default()
+	Version  string       // build version, feeds listing ETag
+}
+
+type server struct {
+	cfg      *config.Config
+	res      *resolve.Resolver
+	log      *slog.Logger
+	version  string
+	render   *web.Renderer
+	pages    map[int][]byte // generic error pages, rendered once
+	clientIP ClientIPFunc
+	html     *RateLimiter
+	dl       *DownloadLimiter
+
+	// testRoutes holds test-only handlers for exact /-/ paths; nil in
+	// production.
+	testRoutes map[string]http.HandlerFunc
+}
+
+// New builds the hardened SafeFTP handler: access log, panic recovery,
+// security headers, method filter and the dispatcher.
+func New(o Options) (http.Handler, error) {
+	s, err := newServer(o)
+	if err != nil {
+		return nil, err
+	}
+	return s.handler(), nil
+}
+
+func newServer(o Options) (*server, error) {
+	if o.Config == nil || o.Resolver == nil {
+		return nil, errors.New("server: Config and Resolver are required")
+	}
+	trusted, err := ParsePrefixes(o.Config.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	rd, err := web.NewRenderer()
+	if err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	logger := o.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &server{
+		cfg:      o.Config,
+		res:      o.Resolver,
+		log:      logger,
+		version:  o.Version,
+		render:   rd,
+		clientIP: NewClientIP(trusted),
+		html:     NewRateLimiter(o.Config.Limits.HTMLRPS, o.Config.Limits.HTMLBurst),
+		dl:       NewDownloadLimiter(o.Config.Limits.DownloadsPerIP, o.Config.Limits.DownloadsTotal),
+	}
+	if s.pages, err = renderErrorPages(rd, o.Config.SiteName); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	return s, nil
+}
+
+// handler assembles the middleware chain. The access log is outermost so
+// it records the final status, including recovered panics.
+func (s *server) handler() http.Handler {
+	return s.accessLog(s.recoverPanic(s.securityHeaders(s.methodFilter(http.HandlerFunc(s.dispatch)))))
+}
+
+// NewHTTPServer returns an http.Server with the SafeFTP timeouts. There is
+// deliberately no WriteTimeout: large downloads are bounded by the slot
+// limits, not by time. Server errors go to slog.Default at warn level.
+func NewHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    16384,
+		// "OPTIONS *" must reach the method filter (405 with security
+		// headers) instead of net/http's built-in 200.
+		DisableGeneralOptionsHandler: true,
+		ErrorLog:                     slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+	}
+}
+
+// dispatch routes a request that passed the method filter (rules 2-4).
+func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
+	raw, err := resolve.RequestPath(r)
+	if err != nil {
+		s.treeNotFound(w, r, "", err)
+		return
+	}
+	if raw == healthzPath {
+		stateFrom(r).debug = true
+		s.healthz(w, r)
+		return
+	}
+	if h, ok := s.testRoutes[raw]; ok {
+		h(w, r)
+		return
+	}
+	if strings.HasPrefix(raw, "/-/") {
+		// Static assets, search and sums arrive in later milestones.
+		s.treeNotFound(w, r, raw, nil)
+		return
+	}
+	s.tree(w, r, raw)
+}
+
+func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", "3")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte("ok\n"))
+	}
+}

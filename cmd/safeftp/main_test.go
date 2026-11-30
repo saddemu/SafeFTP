@@ -39,13 +39,31 @@ func TestRunNoArgs(t *testing.T) {
 }
 
 func TestRunNotImplemented(t *testing.T) {
-	for _, c := range []string{"serve", "verify", "healthcheck"} {
-		var out, errb bytes.Buffer
-		if code := run([]string{c}, &out, &errb); code != 1 {
-			t.Fatalf("%s: code = %d, want 1", c, code)
-		}
-		if !strings.Contains(errb.String(), "not implemented") {
-			t.Fatalf("%s: stderr = %q", c, errb.String())
-		}
+	var out, errb bytes.Buffer
+	if code := run([]string{"verify"}, &out, &errb); code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	if !strings.Contains(errb.String(), "not implemented") {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+}
+
+func TestRunStreams(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := run([]string{"version"}, &out, &errb); code != 0 || errb.Len() != 0 || out.Len() == 0 {
+		t.Fatalf("version: code=%d out=%q err=%q", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"version", "extra"}, &out, &errb); code != 2 {
+		t.Fatalf("version extra: code = %d, want 2", code)
+	}
+	if out.Len() != 0 || !strings.Contains(errb.String(), usageLine) {
+		t.Fatalf("version extra: out=%q err=%q", out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run(nil, &out, &errb); code != 2 || out.Len() != 0 {
+		t.Fatalf("no args: code=%d out=%q", code, out.String())
 	}
 }

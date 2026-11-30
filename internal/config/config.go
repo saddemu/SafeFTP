@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // embed the timezone database so the scratch image can resolve zones
@@ -99,11 +101,43 @@ func Parse(r io.Reader) (*Config, error) {
 		return nil, errors.New("config must contain a single YAML document")
 	}
 
-	c.BaseURL = strings.TrimSuffix(c.BaseURL, "/")
+	c.BaseURL = normaliseBaseURL(strings.TrimSuffix(c.BaseURL, "/"))
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	return &c, nil
+}
+
+// normaliseBaseURL lowercases scheme and host and drops the default port so
+// later code can build links as BaseURL + escapedPath. Input that is not a
+// plain origin is returned unchanged (apart from what is safe to fix) and is
+// rejected by Validate.
+func normaliseBaseURL(raw string) string {
+	if strings.ContainsAny(raw, "?#") {
+		return raw // Validate rejects it
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := u.Port()
+	if n, err := strconv.Atoi(port); err == nil && n >= 1 && n <= 65535 {
+		port = strconv.Itoa(n) // canonical form; invalid ports stay for Validate
+	}
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	// Anything beyond scheme and host (path, userinfo) is kept for Validate.
+	u.Scheme, u.Host = scheme, host
+	return u.String()
 }
 
 // Load opens path and parses it.
