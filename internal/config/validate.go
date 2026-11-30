@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -39,7 +40,8 @@ func (c *Config) Validate() error {
 	default:
 		add("invalid language %q (want auto, en or it)", c.Language)
 	}
-	if _, err := time.LoadLocation(c.Timezone); err != nil {
+	// LoadLocation("") silently means UTC; an explicit empty value is a mistake.
+	if _, err := time.LoadLocation(c.Timezone); err != nil || c.Timezone == "" {
 		add("invalid timezone %q", c.Timezone)
 	}
 	if c.RescanInterval < minRescanInterval {
@@ -128,6 +130,9 @@ func validateBaseURL(raw string, allowInsecure bool) error {
 	if raw == "" {
 		return errors.New("base_url is required")
 	}
+	if strings.ContainsAny(raw, "?#") {
+		return errors.New("base_url must be an origin: scheme and host only, no path, query, fragment or credentials")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return errors.New("base_url is not a valid URL")
@@ -135,8 +140,27 @@ func validateBaseURL(raw string, allowInsecure bool) error {
 	if u.Scheme != "https" && (u.Scheme != "http" || !allowInsecure) {
 		return errors.New("base_url must be https (http needs allow_insecure_base_url)")
 	}
+	if !validOriginHost(u) {
+		return errors.New("base_url must be an origin: scheme and host only, no path, query, fragment or credentials")
+	}
 	if u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil || u.Opaque != "" {
 		return errors.New("base_url must be an origin: scheme and host only, no path, query, fragment or credentials")
 	}
 	return nil
+}
+
+// validOriginHost rejects non-ASCII or percent-encoded hosts (operators must
+// use the punycode form) and ports outside 1-65535.
+func validOriginHost(u *url.URL) bool {
+	for i := 0; i < len(u.Host); i++ {
+		if b := u.Host[i]; b >= 0x80 || b == '%' {
+			return false
+		}
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
 }

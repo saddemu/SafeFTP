@@ -5,6 +5,7 @@ site_name: "Example Files"
 
 # Public origin of the service: scheme and host only, no path.
 # https is required unless allow_insecure_base_url is true (local testing only).
+# origin only; IDN hosts in punycode xn-- form
 base_url: "https://files.example.com"
 allow_insecure_base_url: false
 
