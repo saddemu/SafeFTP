@@ -86,6 +86,8 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | Methods other than GET/HEAD, request bodies, WebDAV verbs | 405 with `Allow: GET, HEAD`; bodies rejected |
 | Many or overlapping ranges (amplification) | More than `max_ranges`, or overlapping/unsorted ranges, gives 416 before `ServeContent` |
 | Oversized headers, slow headers (Slowloris) | `MaxHeaderBytes 16 KiB`, `ReadHeaderTimeout 10s`, `ReadTimeout 30s` |
+| Pipelined request smuggled behind a refused request body | 405 for any request with a body sets `Connection: close`, so leftover bytes are never parsed as a request |
+| Range parser divergence between our guard and `ServeContent` | The guard mirrors Go's `parseRange` (comma count, unparseable multi-spec, zero suffix, `+`, CR/LF); differential fuzz target |
 | Huge `Accept-Language` / `q` | Truncated or rejected (`q` limited to 100 runes and 8 tokens) |
 
 ### 5.4 Denial of service (T2 → A6)
@@ -97,7 +99,9 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | Slow-read clients holding download slots | Slot caps bound the damage. nginx `send_timeout` drops stalled clients, which releases the upstream connection. TCP keepalive. | No per-connection progress watchdog, because wrapping the file would disable `sendfile` (R3) |
 | Search CPU | 1,000-entry index; substring match is O(n·tokens); 200-result cap | — |
 | Hasher starving clients of disk | One worker, throughput cap, reduced further while downloads are in flight | — |
-| Rate-limiter map growth | Bounded map with lazy eviction of idle entries | — |
+| IPv6 address rotation within a /64 to dodge per-IP limits | Limiter keys IPv6 clients by /64 | — |
+| Eviction-scan CPU under a flood of new keys | A full scan that frees nothing backs off for 1 s (new keys are denied without scanning meanwhile); a scan that frees entries does not back off | — |
+| Rate-limiter map growth | Bounded map with lazy eviction of idle entries | Table saturation by an IPv6 /48 (R10) |
 
 ### 5.5 Integrity of downloads (T3, T5 → A3, A4)
 
@@ -146,7 +150,9 @@ Restricting egress is left to the operator (R5).
 | R5 | Container has network egress | A published port is incompatible with an `internal: true` network. Document a host firewall rule (DOCKER-USER chain) that drops egress from the compose subnet. |
 | R6 | Files themselves may be malicious (for example a trojaned ISO) | Out of scope; signatures prove origin, not safety |
 | R7 | `follow_symlinks: true` lets an operator-created link expose a hidden name or subtree (e.g. `pub -> .git`) | Default is false; README warning (M7); operators audit links |
-| R8 | Folded hidden matching is not sound for negated classes / `?` with length-changing folds | Documented; prefer literal and `*` patterns; validation in M2 |
+| R8 | Folded hidden matching is not sound for negated classes / `?` with length-changing folds | Mitigated: `resolve.New` rejects such patterns |
+| R9 | `net/http`'s own 400/431/501/505 responses lack our security headers | Fixed bodies, no reflection of input; accept |
+| R10 | Rate-limiter table saturation: the HTML limiter holds at most 65,536 keys (IPv6 keyed by /64). An attacker controlling an IPv6 /48 (65,536 /64s) who sends one request per /64 every < 10 minutes (~110 rps) keeps every entry fresh; new visitors then get 429 on listings and 404s until entries age out (known download URLs keep working). | Rate-limit at the edge: nginx `limit_req` keyed per /48 for IPv6 (a `map` on `$binary_remote_addr` prefix or `$remote_addr` regex), or a CDN. A shared overflow bucket or coarser keys are a candidate for M7 after benchmarks. |
 
 ## 7. Review checklist (final milestone)
 

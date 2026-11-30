@@ -2,11 +2,29 @@
 
 SafeFTP is a read-only HTTPS file server. Despite the name it does not speak FTP.
 
-Status: pre-alpha — under active development, nothing is usable yet.
+Status: pre-alpha — local testing only; not ready for production.
 
 ## Quickstart
 
 TODO(M7)
+
+## Running locally
+
+```sh
+make build
+./bin/safeftp serve -config <your config>
+```
+
+The example config (`examples/config.yaml.example`) points at `/data/...`; those directories
+must exist (or edit the paths). The example uses `listen: ":5803"` for containers; for local
+runs set `listen: 127.0.0.1:5803` in your config. Then check it responds:
+
+```sh
+curl -I http://127.0.0.1:5803/
+```
+
+The server speaks plain HTTP. In production it must sit behind a TLS-terminating reverse
+proxy such as nginx (examples will land in `examples/` in M6).
 
 ## Configuration
 
