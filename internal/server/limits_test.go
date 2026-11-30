@@ -1,0 +1,254 @@
+package server
+
+import (
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+)
+
+var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func newTestRL() (*RateLimiter, *time.Time) {
+	l := NewRateLimiter(10, 20)
+	cur := t0
+	l.now = func() time.Time { return cur }
+	return l, &cur
+}
+
+func ipN(n int) netip.Addr {
+	return netip.AddrFrom4([4]byte{10, byte(n >> 16 & 0xff), byte(n >> 8 & 0xff), byte(n & 0xff)})
+}
+
+func fillFull(t *testing.T, l *RateLimiter) {
+	t.Helper()
+	for i := range 65536 {
+		if ok, _ := l.Allow(ipN(i)); !ok {
+			t.Fatalf("insert %d denied", i)
+		}
+	}
+}
+
+func TestRateLimiterBurstAndRefill(t *testing.T) {
+	l, cur := newTestRL()
+	ip := netip.MustParseAddr("192.0.2.1")
+	for i := range 20 {
+		if ok, _ := l.Allow(ip); !ok {
+			t.Fatalf("call %d denied", i+1)
+		}
+	}
+	ok, ra := l.Allow(ip)
+	if ok {
+		t.Fatal("21st call allowed")
+	}
+	if ra <= 0 || ra > time.Second {
+		t.Fatalf("retryAfter = %v, want (0,1s]", ra)
+	}
+	if ra != 100*time.Millisecond {
+		t.Fatalf("retryAfter = %v, want 100ms", ra)
+	}
+	*cur = cur.Add(100 * time.Millisecond)
+	if ok, _ := l.Allow(ip); !ok {
+		t.Fatal("call after 100ms denied")
+	}
+	if ok, _ := l.Allow(ip); ok {
+		t.Fatal("second call after 100ms allowed")
+	}
+}
+
+func TestRateLimiterRefillCapsAtBurst(t *testing.T) {
+	l, cur := newTestRL()
+	ip := netip.MustParseAddr("192.0.2.1")
+	l.Allow(ip)
+	*cur = cur.Add(5 * time.Minute)
+	n := 0
+	for ok, _ := l.Allow(ip); ok; ok, _ = l.Allow(ip) {
+		n++
+	}
+	if n != 20 {
+		t.Fatalf("allowed %d after long idle, want 20", n)
+	}
+}
+
+func TestRateLimiterPerIP(t *testing.T) {
+	l, _ := newTestRL()
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	for range 20 {
+		l.Allow(a)
+	}
+	if ok, _ := l.Allow(a); ok {
+		t.Fatal("a not exhausted")
+	}
+	if ok, _ := l.Allow(b); !ok {
+		t.Fatal("b affected by a")
+	}
+	if ok, _ := l.Allow(netip.Addr{}); !ok {
+		t.Fatal("zero addr key denied")
+	}
+}
+
+func TestRateLimiterEviction(t *testing.T) {
+	l, cur := newTestRL()
+	fillFull(t, l)
+	if len(l.buckets) != 65536 {
+		t.Fatalf("len = %d", len(l.buckets))
+	}
+	*cur = cur.Add(11 * time.Minute)
+	if ok, _ := l.Allow(ipN(70000)); !ok {
+		t.Fatal("new ip denied after idle")
+	}
+	if len(l.buckets) > 65536 {
+		t.Fatalf("len = %d", len(l.buckets))
+	}
+	if len(l.buckets) != 1 {
+		t.Fatalf("old entries remain: len = %d", len(l.buckets))
+	}
+	if _, ok := l.buckets[ipN(0)]; ok {
+		t.Fatal("old entry survived")
+	}
+}
+
+func TestRateLimiterKeepsRecentOnEviction(t *testing.T) {
+	l, cur := newTestRL()
+	fillFull(t, l)
+	*cur = cur.Add(9 * time.Minute)
+	l.Allow(ipN(5)) // touched
+	*cur = cur.Add(2 * time.Minute)
+	if ok, _ := l.Allow(ipN(70000)); !ok {
+		t.Fatal("denied")
+	}
+	if _, ok := l.buckets[ipN(5)]; !ok {
+		t.Fatal("recent entry evicted")
+	}
+	if len(l.buckets) != 2 {
+		t.Fatalf("len = %d, want 2", len(l.buckets))
+	}
+}
+
+func TestRateLimiterBoundedUnderFlood(t *testing.T) {
+	l, _ := newTestRL()
+	fillFull(t, l)
+	for i := 65536; i < 70000; i++ {
+		ok, ra := l.Allow(ipN(i))
+		if ok || ra != time.Second {
+			t.Fatalf("flood ip %d: ok=%v ra=%v", i, ok, ra)
+		}
+	}
+	if len(l.buckets) != 65536 {
+		t.Fatalf("len = %d", len(l.buckets))
+	}
+	// Known IPs still work while full.
+	if ok, _ := l.Allow(ipN(1)); !ok {
+		t.Fatal("known ip denied while full")
+	}
+}
+
+func TestRateLimiterFloodScansOnce(t *testing.T) {
+	l, cur := newTestRL()
+	fillFull(t, l)
+	base := l.scans
+	for i := 100000; i < 110000; i++ {
+		l.Allow(ipN(i))
+	}
+	if got := l.scans - base; got != 1 {
+		t.Fatalf("scans during flood = %d, want 1", got)
+	}
+	// After the backoff window a new scan is allowed.
+	*cur = cur.Add(time.Second)
+	l.Allow(ipN(120000))
+	if got := l.scans - base; got != 2 {
+		t.Fatalf("scans after backoff = %d, want 2", got)
+	}
+}
+
+func TestDownloadLimiterPerIP(t *testing.T) {
+	l := NewDownloadLimiter(16, 128)
+	ip := netip.MustParseAddr("192.0.2.1")
+	var rel []func()
+	for i := range 16 {
+		r, ok := l.Acquire(ip)
+		if !ok {
+			t.Fatalf("acquire %d denied", i+1)
+		}
+		rel = append(rel, r)
+	}
+	if r, ok := l.Acquire(ip); ok || r != nil {
+		t.Fatal("17th allowed or release non-nil")
+	}
+	rel[0]()
+	if _, ok := l.Acquire(ip); !ok {
+		t.Fatal("release did not free slot")
+	}
+}
+
+func TestDownloadLimiterTotal(t *testing.T) {
+	l := NewDownloadLimiter(16, 128)
+	var rel []func()
+	for i := range 128 {
+		r, ok := l.Acquire(ipN(i / 8)) // 16 IPs x 8
+		if !ok {
+			t.Fatalf("acquire %d denied", i+1)
+		}
+		rel = append(rel, r)
+	}
+	if _, ok := l.Acquire(ipN(999)); ok {
+		t.Fatal("129th allowed")
+	}
+	rel[0]()
+	if _, ok := l.Acquire(ipN(999)); !ok {
+		t.Fatal("slot not freed")
+	}
+}
+
+func TestDownloadLimiterDoubleRelease(t *testing.T) {
+	l := NewDownloadLimiter(2, 4)
+	ip := netip.MustParseAddr("192.0.2.1")
+	r1, _ := l.Acquire(ip)
+	r2, _ := l.Acquire(ip)
+	r1()
+	r1()
+	r1()
+	if l.total != 1 || l.perIP[ip] != 1 {
+		t.Fatalf("total=%d perIP=%d, want 1/1", l.total, l.perIP[ip])
+	}
+	r2()
+	if l.total != 0 || len(l.perIP) != 0 {
+		t.Fatalf("total=%d len(perIP)=%d, want 0/0", l.total, len(l.perIP))
+	}
+}
+
+func TestDownloadLimiterConcurrent(t *testing.T) {
+	l := NewDownloadLimiter(16, 128)
+	var wg sync.WaitGroup
+	for g := range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ip := ipN(g % 10)
+			for range 1000 {
+				if r, ok := l.Acquire(ip); ok {
+					r()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if l.total != 0 || len(l.perIP) != 0 {
+		t.Fatalf("total=%d len(perIP)=%d, want 0/0", l.total, len(l.perIP))
+	}
+}
+
+func TestRateLimiterConcurrent(_ *testing.T) {
+	l := NewRateLimiter(10, 20)
+	var wg sync.WaitGroup
+	for g := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				l.Allow(ipN(g))
+			}
+		}()
+	}
+	wg.Wait()
+}
