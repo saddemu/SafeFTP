@@ -32,4 +32,9 @@ jobs:
           # "BSD-3-Clause AND LicenseRef-scancode-google-patent-license-golang".
           allow-licenses: Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, OFL-1.1, 0BSD, MPL-2.0, LicenseRef-scancode-google-patent-license-golang
           # Dev tools in the tools/ modules; never linked into the shipped binary.
-          allow-dependencies-licenses: pkg:golang/github.com/golangci/golangci-lint/v2
+          # xz and lzip-go are gitleaks archive deps with compound licences
+          # (0BSD AND public-domain; Apache-2.0 AND CC-BY-4.0 AND MIT).
+          allow-dependencies-licenses: >-
+            pkg:golang/github.com/golangci/golangci-lint/v2,
+            pkg:golang/github.com/mikelolasagasti/xz,
+            pkg:golang/github.com/sorairolake/lzip-go
