@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.SiteName}}</title>
+</head>
+<body>
+<header>
+<a href="/">{{.SiteName}}</a>
+<span class="badge">read-only</span>
+{{template "nav" .}}
+</header>
+{{template "content" .}}
+{{template "footer" .}}
+</body>
+</html>
+{{define "footer"}}<footer>
+<p>download only · resume supported (HTTP Range)</p>
+<p>verify integrity with SHA256SUMS</p>
+</footer>{{end}}
