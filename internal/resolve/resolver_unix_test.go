@@ -187,3 +187,40 @@ func TestOpenFIFOSwap(t *testing.T) {
 		t.Fatalf("Open after FIFO swap = %v, want ErrNotFound", oerr)
 	}
 }
+
+func fdCount(t *testing.T) int {
+	t.Helper()
+	for _, dir := range []string{"/proc/self/fd", "/dev/fd"} {
+		if ents, err := os.ReadDir(dir); err == nil {
+			return len(ents)
+		}
+	}
+	t.Skip("no fd directory available")
+	return 0
+}
+
+func TestNewClosesRootsOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good")
+	if err := os.Mkdir(good, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	secs := []config.Section{{Name: "iso", Sources: []config.Source{
+		{Name: "ok", Path: good},
+		{Name: "bad", Path: filepath.Join(dir, "missing")},
+	}}}
+	fail := func() {
+		if r, err := New(secs, Options{}); err == nil {
+			_ = r.Close()
+			t.Fatal("New succeeded")
+		}
+	}
+	fail() // warm up lazy runtime fds
+	before := fdCount(t)
+	for range 50 {
+		fail()
+	}
+	if after := fdCount(t); after != before {
+		t.Errorf("fd count %d -> %d: roots leaked on failure", before, after)
+	}
+}

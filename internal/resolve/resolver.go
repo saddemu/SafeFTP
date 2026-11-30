@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -68,6 +69,12 @@ func New(sections []config.Section, opts Options) (_ *Resolver, err error) {
 	folded := make([]string, len(opts.HiddenPatterns))
 	for i, p := range opts.HiddenPatterns {
 		folded[i] = foldName(p)
+		if hasNegatedClass(p) {
+			return nil, fmt.Errorf("hidden pattern %d (%q): negated character class is not fold-sound", i+1, p)
+		}
+		if hasUnescapedQuestion(p) && utf8.RuneCountInString(folded[i]) != utf8.RuneCountInString(p) {
+			return nil, fmt.Errorf(`hidden pattern %d (%q): "?" with length-changing case folding is not fold-sound`, i+1, p)
+		}
 		if _, perr := path.Match(p, ""); perr != nil {
 			return nil, fmt.Errorf("hidden pattern %d (%q): invalid glob", i+1, p)
 		}
@@ -90,6 +97,9 @@ func New(sections []config.Section, opts Options) (_ *Resolver, err error) {
 		if !validName(sec.Name) {
 			return nil, fmt.Errorf("section %q: invalid name", sec.Name)
 		}
+		if r.Hidden(sec.Name) {
+			return nil, fmt.Errorf("section %q: name matches a hidden pattern", sec.Name)
+		}
 		if _, dup := r.sections[sec.Name]; dup {
 			return nil, fmt.Errorf("section %q: duplicate name", sec.Name)
 		}
@@ -99,6 +109,9 @@ func New(sections []config.Section, opts Options) (_ *Resolver, err error) {
 		for _, src := range sec.Sources {
 			if !validName(src.Name) {
 				return nil, fmt.Errorf("source %q in section %q: invalid name", src.Name, sec.Name)
+			}
+			if r.Hidden(src.Name) {
+				return nil, fmt.Errorf("source %q in section %q: name matches a hidden pattern", src.Name, sec.Name)
 			}
 			if _, dup := s.sources[src.Name]; dup {
 				return nil, fmt.Errorf("source %q in section %q: duplicate name", src.Name, sec.Name)
@@ -113,6 +126,35 @@ func New(sections []config.Section, opts Options) (_ *Resolver, err error) {
 		}
 	}
 	return r, nil
+}
+
+// hasNegatedClass reports whether p contains "[^" or "[!" outside a
+// backslash escape.
+func hasNegatedClass(p string) bool {
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			i++
+		case '[':
+			if i+1 < len(p) && (p[i+1] == '^' || p[i+1] == '!') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasUnescapedQuestion reports whether p contains a "?" wildcard.
+func hasUnescapedQuestion(p string) bool {
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			i++
+		case '?':
+			return true
+		}
+	}
+	return false
 }
 
 // validName reports whether a section or source name can be reached as a
@@ -331,6 +373,9 @@ func (r *Resolver) stat(root *os.Root, rel []string) (fs.FileInfo, error) {
 // checks with os.SameFile that it is still the inode Resolve saw. Any
 // mismatch or failure is ErrNotFound. Site-root and section-level targets
 // cannot be opened.
+//
+// t must come from Resolve on this same Resolver; a Target from another
+// Resolver is not meaningful here.
 //
 // The returned file's Name() and any *fs.PathError from its methods
 // contain the host path: callers must never render them.
