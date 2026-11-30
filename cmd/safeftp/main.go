@@ -2,9 +2,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -23,9 +26,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
+		if len(args) != 1 {
+			_, _ = io.WriteString(stderr, usage)
+			return 2
+		}
 		_, _ = fmt.Fprintf(stdout, "safeftp %s\n", version)
 		return 0
-	case "serve", "verify", "healthcheck":
+	case "serve":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runServe(ctx, args[1:], stdout, stderr)
+	case "healthcheck":
+		return runHealthcheck(args[1:], stdout, stderr)
+	case "verify":
 		_, _ = fmt.Fprintf(stderr, "safeftp %s: not implemented\n", args[0])
 		return 1
 	default:
