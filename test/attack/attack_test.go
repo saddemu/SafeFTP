@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/saddemu/safeftp/internal/web"
+	webdist "github.com/saddemu/safeftp/web"
 )
 
 // Every row runs against a follow_symlinks false and a follow_symlinks true
@@ -119,6 +122,24 @@ func bodyHas(has []string, absent ...string) func(*testing.T, response, bool) {
 	}
 }
 
+// hostileNameEscaped asserts the attribute-breakout name appears escaped in
+// the title attribute and in both visually hidden action texts (download and
+// link), and that no element was injected.
+func hostileNameEscaped(t *testing.T, r response, _ bool) {
+	t.Helper()
+	body := string(r.body)
+	const esc = "&#34;&gt;&lt;svg onload=alert(1)&gt;.iso"
+	if !strings.Contains(body, `title="`+esc+`"`) {
+		t.Errorf("body lacks title attribute with the escaped name")
+	}
+	if n := strings.Count(body, "<bdi>"+esc+"</bdi></span>"); n != 2 {
+		t.Errorf("hidden action texts with the escaped name = %d, want 2", n)
+	}
+	if strings.Contains(strings.ToLower(body), "<svg onload") {
+		t.Error("body contains an injected <svg onload")
+	}
+}
+
 // listingAbsent is the common listing assertion: nothing hidden, special,
 // unsafe or outside is listed.
 var listingAbsent = []string{
@@ -158,6 +179,10 @@ var traversalRows = []row{
 	{
 		name: "absolute form root escape", want: want(notFound), forbid: []string{"evil.example"},
 		req: request{method: http.MethodGet, target: "http://evil.example/../../etc/passwd", noHost: true, headers: []string{"Host", "evil.example"}},
+	},
+	{
+		name: "italian traversal 404", req: get("/iso/linux/../../outside/secret.txt", "Accept-Language", "it"), want: want(notFound),
+		forbid: []string{sentinelOutside}, check: bodyHas([]string{"Non trovato", `<html lang="it"`}),
 	},
 	{name: "trailing dotdot", req: get("/iso/linux/.."), want: want(notFound), check: noRedirect},
 	{name: "trailing dot", req: get("/iso/linux/."), want: want(notFound), check: noRedirect},
@@ -400,7 +425,7 @@ var headerRows = []row{
 		req: request{raw: "GET /iso/linux/ HTTP/1.1\r\nHost: " + testHost + "\r\n evil.example\r\nConnection: close\r\n\r\n"},
 	},
 	{name: "accept-encoding on download", req: get(aISOPath, "Accept-Encoding", "br, gzip"), want: want(200), check: noEncoding(aISO)},
-	{name: "accept-encoding on listing", req: get("/iso/linux/", "Accept-Encoding", "br, gzip"), want: want(200), check: noEncoding(nil)},
+	{name: "accept-encoding on listing", req: get("/iso/linux/", "Accept-Encoding", "br, gzip"), want: want(200), check: gzipOnly},
 	{name: "duplicate host", req: request{method: "GET", target: "/", headers: []string{"Host", "evil.example"}}, want: want(badRequest), preHandler: true},
 	{name: "missing host", req: request{method: "GET", target: "/", noHost: true}, want: want(badRequest), preHandler: true},
 	{name: "http 1.0 without host", req: request{method: "GET", target: "/iso/linux/", proto: "HTTP/1.0", noHost: true}, want: want(200)},
@@ -410,6 +435,7 @@ var headerRows = []row{
 	{name: "header over limit", req: get("/", "X-Pad", strings.Repeat("a", 24<<10)), want: want(http.StatusRequestHeaderFieldsTooLarge), preHandler: true},
 	{name: "nul in header value", req: get("/", "User-Agent", "a\x00b"), want: want(badRequest), preHandler: true},
 	{name: "huge accept language", req: get("/iso/linux/", "Accept-Language", strings.Repeat("en-US;q=0.9,", 1000)), want: want(200)},
+	{name: "oversized accept language 8kb", req: get("/iso/linux/", "Accept-Language", strings.Repeat("x", 8<<10)), want: want(200), check: bodyHas([]string{`<html lang="en"`})},
 	{name: "huge if none match", req: get("/iso/linux/", "If-None-Match", strings.Repeat(`W/"x",`, 1500)), want: want(200)},
 	{name: "many headers", req: get("/iso/linux/", manyHeaders(200)...), want: want(200)},
 }
@@ -424,6 +450,15 @@ func noEncoding(want []byte) func(*testing.T, response, bool) {
 		if want != nil && !bytes.Equal(r.body, want) {
 			t.Errorf("body differs (%d bytes)", len(r.body))
 		}
+	}
+}
+
+// gzipOnly asserts a dynamic page is plain or gzip, never br (only gzip is
+// implemented for HTML).
+func gzipOnly(t *testing.T, r response, _ bool) {
+	t.Helper()
+	if v := r.header.Values("Content-Encoding"); len(v) > 1 || (len(v) == 1 && v[0] != "gzip") {
+		t.Errorf("Content-Encoding %q, want none or gzip", v)
 	}
 }
 
@@ -509,7 +544,7 @@ var hostileRows = []row{
 	},
 	{
 		name: "listing escapes attribute breakout", req: get("/iso/linux/"), want: want(200), needs: nameSVG,
-		check: bodyHas([]string{"<bdi>&#34;&gt;&lt;svg onload=alert(1)&gt;.iso</bdi>"}, "<svg onload", `"><svg`),
+		check: hostileNameEscaped,
 	},
 	{
 		name: "listing quote name", req: get("/iso/linux/"), want: want(200), needs: nameQuote,
@@ -685,6 +720,33 @@ var rangeRows = []row{
 
 func TestAttackRanges(t *testing.T) { runTable(t, rangeRows) }
 
+// --- static assets (/-/static/ serves only exact fingerprinted names) ---
+
+// staticCSS is the real hashed app.css file name from the built manifest.
+var staticCSS = func() string {
+	a, err := web.LoadAssets(webdist.Dist, "dist")
+	if err != nil {
+		panic(err)
+	}
+	return strings.TrimPrefix(a.URL("app.css"), "/-/static/")
+}()
+
+var staticRows = []row{
+	{name: "static control", req: get("/-/static/" + staticCSS), want: want(200)},
+	{name: "static manifest", req: get("/-/static/manifest.json"), want: want(notFound)},
+	{name: "static logical name", req: get("/-/static/app.css"), want: want(notFound)},
+	{name: "static dotdot segment", req: get("/-/static/x/../" + staticCSS), want: want(notFound)},
+	{name: "static encoded dotdot", req: get("/-/static/%2e%2e/go.mod"), want: want(notFound)},
+	{name: "static encoded slash dotdot", req: get("/-/static/..%2fgo.mod"), want: want(notFound)},
+	{name: "static double encoded dotdot", req: get("/-/static/%252e%252e/go.mod"), want: want(notFound)},
+	{name: "static directory", req: get("/-/static/"), want: want(notFound)},
+	{name: "static nested", req: get("/-/static/a/b.css"), want: want(notFound)},
+	{name: "static precompressed br sibling", req: get("/-/static/" + staticCSS + ".br"), want: want(notFound)},
+	{name: "static precompressed gz sibling", req: get("/-/static/" + staticCSS + ".gz"), want: want(notFound)},
+}
+
+func TestAttackStatic(t *testing.T) { runTable(t, staticRows) }
+
 // TestAttackCorpusSize keeps the corpus at its documented size.
 func TestAttackCorpusSize(t *testing.T) {
 	counts := []struct {
@@ -700,6 +762,7 @@ func TestAttackCorpusSize(t *testing.T) {
 		{"hostile", len(hostileRows)},
 		{"queries", len(queryRows)},
 		{"ranges", len(rangeRows)},
+		{"static", len(staticRows)},
 	}
 	total := 0
 	for _, c := range counts {

@@ -25,9 +25,11 @@ import (
 	"time"
 
 	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/server"
 	"github.com/saddemu/safeftp/internal/web"
+	webdist "github.com/saddemu/safeftp/web"
 )
 
 const (
@@ -179,7 +181,7 @@ type instanceOpts struct {
 type instance struct {
 	fx    *fixture
 	addr  string
-	pages map[int][]byte // generic error pages, rendered independently
+	pages map[i18n.Lang]map[int][]byte // generic error pages, rendered independently
 }
 
 // start builds config, resolver and handler and serves them on a loopback
@@ -220,11 +222,16 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 	if err != nil {
 		t.Fatalf("resolver: %v", err)
 	}
+	assets, err := web.LoadAssets(webdist.Dist, "dist")
+	if err != nil {
+		t.Fatalf("assets (run make web): %v", err)
+	}
 	h, err := server.New(server.Options{
 		Config:   cfg,
 		Resolver: res,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Version:  "attack",
+		Assets:   assets,
 	})
 	if err != nil {
 		t.Fatalf("server: %v", err)
@@ -249,17 +256,24 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 		_ = res.Close()
 	})
 
-	rd, err := web.NewRenderer()
+	rd, err := web.NewRenderer(assets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pages := make(map[int][]byte, len(errorTitles))
-	for status, title := range errorTitles {
-		var b bytes.Buffer
-		if err := rd.Error(&b, web.ErrorData{SiteName: siteName, Status: status, Title: title}); err != nil {
-			t.Fatal(err)
+	pages := map[i18n.Lang]map[int][]byte{}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.It} {
+		pages[lang] = make(map[int][]byte, len(errorTitles))
+		for status, title := range errorTitles {
+			var b bytes.Buffer
+			chrome := web.Chrome{SiteName: siteName, L: i18n.For(lang), Loc: time.UTC, TZ: "UTC"}
+			if err := rd.Error(&b, web.ErrorData{Chrome: chrome, Status: status}); err != nil {
+				t.Fatal(err)
+			}
+			if h1 := "<h1>" + strconv.Itoa(status) + " " + title + "</h1>"; lang == i18n.En && !strings.Contains(b.String(), h1) {
+				t.Fatalf("generic page %d lacks %q", status, h1)
+			}
+			pages[lang][status] = b.Bytes()
 		}
-		pages[status] = b.Bytes()
 	}
 	return &instance{fx: fx, addr: ln.Addr().String(), pages: pages}
 }
@@ -453,7 +467,15 @@ func (in *instance) check(t *testing.T, rw row, r response, wantStatus []int) {
 	if v := r.header.Values("Server"); len(v) != 0 {
 		t.Errorf("Server header %q", v)
 	}
-	page, generic := in.pages[r.status]
+	lang := i18n.En
+	if hdrs := rw.req.headers; len(hdrs) >= 2 {
+		for i := 0; i+1 < len(hdrs); i += 2 {
+			if strings.EqualFold(hdrs[i], "Accept-Language") && strings.HasPrefix(hdrs[i+1], "it") {
+				lang = i18n.It
+			}
+		}
+	}
+	page, generic := in.pages[lang][r.status]
 	if !generic {
 		return
 	}
@@ -480,8 +502,15 @@ func (in *instance) check(t *testing.T, rw row, r response, wantStatus []int) {
 		allowed[kv[0]] = true
 	}
 	for k, v := range r.header {
-		if !allowed[k] {
+		if !allowed[k] && k != "Vary" {
 			t.Errorf("error response carries %s %q", k, v)
+		}
+	}
+	for _, v := range r.header.Values("Vary") {
+		for p := range strings.SplitSeq(v, ",") {
+			if p = strings.TrimSpace(p); p != "Accept-Language" && p != "Accept-Encoding" {
+				t.Errorf("error response Vary carries %q (in %q)", p, v)
+			}
 		}
 	}
 	if got := r.header.Get("Cache-Control"); got != "no-store" {
