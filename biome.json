@@ -1,0 +1,23 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"files": {
+		"includes": [
+			"*.json",
+			"*.mjs",
+			"*.ts",
+			"web/**",
+			"test/**",
+			"!web/dist",
+			"!web/src/favicon.svg",
+			"!node_modules",
+			"!package-lock.json"
+		]
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"suspicious": { "noExplicitAny": "error" }
+		}
+	}
+}
