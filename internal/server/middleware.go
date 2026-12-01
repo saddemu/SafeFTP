@@ -35,7 +35,7 @@ var securityHeaderValues = [...][2]string{
 const hstsHeaderValue = "max-age=63072000; includeSubDomains"
 
 // reqState is per-request data shared by the middleware and handlers. It
-// is only touched from the request goroutine (never inside TimeoutHandler).
+// is only touched from the request goroutine.
 type reqState struct {
 	ip    netip.Addr // client address, for the access log
 	key   netip.Addr // limiter key: unmapped, IPv6 aggregated to /64
@@ -189,16 +189,4 @@ func (s *server) allowHTML(w http.ResponseWriter, r *http.Request) bool {
 		s.writeError(w, r, http.StatusTooManyRequests, "Retry-After", retryAfter(wait))
 	}
 	return ok
-}
-
-// withTimeout bounds an HTML handler. On timeout the client gets the
-// generic 503 page; the outer writer already carries the security headers.
-func (s *server) withTimeout(h http.Handler) http.Handler {
-	th := http.TimeoutHandler(h, s.cfg.Limits.HandlerTimeout, string(s.pages[http.StatusServiceUnavailable]))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Used for the 503 body; a completed handler's own headers replace it.
-		w.Header().Set("Content-Type", htmlType)
-		w.Header().Set("Cache-Control", "no-store")
-		th.ServeHTTP(w, r)
-	})
 }

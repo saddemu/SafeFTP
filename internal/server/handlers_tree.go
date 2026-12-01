@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -9,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/listing"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/web"
@@ -41,9 +44,7 @@ func (s *server) tree(w http.ResponseWriter, r *http.Request, raw string) {
 		s.writeError(w, r, http.StatusNotFound)
 		return
 	}
-	s.withTimeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.listing(w, r, t, page)
-	})).ServeHTTP(w, r)
+	s.listing(w, r, t, page, s.lang(r))
 }
 
 // treeNotFound answers 404 under the HTML rate limit. The resolver's
@@ -122,37 +123,45 @@ func etagMatch(header, etag string) bool {
 	return false
 }
 
-// listing renders one page of directory t. It runs inside TimeoutHandler,
-// so it must not touch reqState.
-func (s *server) listing(w http.ResponseWriter, r *http.Request, t resolve.Target, page int) {
-	pg, err := listing.List(s.res, t, page, s.cfg.PageSize, s.version)
+// listing renders one page of directory t in lang. The listing work runs
+// under the handler deadline; a panic propagates to recoverPanic.
+func (s *server) listing(w http.ResponseWriter, r *http.Request, t resolve.Target, page int, lang i18n.Lang) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Limits.HandlerTimeout)
+	defer cancel()
+	pg, err := s.list(ctx, s.res, t, page, s.cfg.PageSize, s.renderKey+"|"+string(lang))
 	if err != nil {
-		s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing failed", slog.String("reason", err.Error()))
-		s.writeError(w, r, http.StatusNotFound)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			s.log.LogAttrs(r.Context(), slog.LevelWarn, "listing deadline exceeded")
+			s.writeError(w, r, http.StatusServiceUnavailable)
+		case errors.Is(err, context.Canceled):
+			s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing canceled")
+			s.writeError(w, r, http.StatusServiceUnavailable)
+		default:
+			s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing failed", slog.String("reason", err.Error()))
+			s.writeError(w, r, http.StatusNotFound)
+		}
 		return
 	}
 	h := w.Header()
+	s.vary(h)
 	h.Set("Etag", pg.ETag)
 	h.Set("Cache-Control", "no-cache")
 	if inm := strings.Join(r.Header.Values("If-None-Match"), ","); inm != "" && etagMatch(inm, pg.ETag) {
+		h.Add("Vary", "Accept-Encoding")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	var buf bytes.Buffer
-	if err := s.render.Index(&buf, s.indexData(t, pg)); err != nil {
+	if err := s.render.Index(&buf, s.indexData(t, pg, lang)); err != nil {
 		s.log.LogAttrs(r.Context(), slog.LevelError, "render failed", slog.String("err", err.Error()))
 		s.writeError(w, r, http.StatusInternalServerError)
 		return
 	}
-	h.Set("Content-Type", htmlType)
-	h.Set("Content-Length", strconv.Itoa(buf.Len()))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(buf.Bytes())
-	}
+	s.writeHTML(w, r, http.StatusOK, buf.Bytes())
 }
 
-func (s *server) indexData(t resolve.Target, pg listing.Page) web.IndexData {
+func (s *server) indexData(t resolve.Target, pg listing.Page, lang i18n.Lang) web.IndexData {
 	segs := escapedSegments(t)
 	names := append([]string{t.Section, t.Source}, t.Rel...)
 	crumbs := []web.Crumb{{Name: "/", Href: "/"}}
@@ -171,15 +180,17 @@ func (s *server) indexData(t resolve.Target, pg listing.Page) web.IndexData {
 		}
 		rows = append(rows, row)
 	}
+	c := s.chromeFor(lang)
+	c.Sections = s.res.Sections()
+	c.Active = t.Section
+	c.Title = humanTitle(names[:len(segs)])
 	d := web.IndexData{
-		SiteName: s.cfg.SiteName,
-		Sections: s.res.Sections(),
-		Active:   t.Section,
-		Crumbs:   crumbs,
-		Rows:     rows,
-		Total:    pg.Total,
-		Page:     pg.Page,
-		Pages:    pg.Pages,
+		Chrome:  c,
+		Crumbs:  crumbs,
+		Rows:    rows,
+		Total:   pg.Total,
+		PageNum: pg.Page,
+		Pages:   pg.Pages,
 	}
 	if pg.Page > 1 {
 		d.PrevHref = "?page=" + strconv.Itoa(pg.Page-1)
@@ -188,4 +199,30 @@ func (s *server) indexData(t resolve.Target, pg listing.Page) web.IndexData {
 		d.NextHref = "?page=" + strconv.Itoa(pg.Page+1)
 	}
 	return d
+}
+
+// humanTitle renders path segments as "/ a / b /"; no segments yield "".
+// Embedding/override/isolate controls are stripped from each segment
+// first, then it is wrapped in FSI...PDI, so a name (even one containing
+// a PDI) cannot reorder or escape out of its isolate.
+func humanTitle(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	iso := make([]string, len(names))
+	for i, n := range names {
+		iso[i] = "\u2068" + stripBidi(n) + "\u2069"
+	}
+	return "/ " + strings.Join(iso, " / ") + " /"
+}
+
+// stripBidi removes the explicit bidi formatting controls U+202A-U+202E
+// and U+2066-U+2069.
+func stripBidi(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, s)
 }

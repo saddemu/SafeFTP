@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/web"
+	webdist "github.com/saddemu/safeftp/web"
 )
 
 const (
@@ -142,7 +144,7 @@ sections:
 	t.Cleanup(func() { _ = res.Close() })
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	s, err := newServer(Options{Config: cfg, Resolver: res, Logger: logger, Version: testVersion})
+	s, err := newServer(Options{Config: cfg, Resolver: res, Logger: logger, Version: testVersion, Assets: testAssets(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,14 +169,25 @@ func (f *fixture) doFrom(ip, method, target string, hdr ...string) *httptest.Res
 }
 
 // errorPage renders the generic page the server must send for status.
-func errorPage(t *testing.T, status int, title string) string {
+// testAssets loads the real built assets; every test server uses it.
+func testAssets(t *testing.T) *web.Assets {
 	t.Helper()
-	rd, err := web.NewRenderer()
+	a, err := web.LoadAssets(webdist.Dist, "dist")
+	if err != nil {
+		t.Fatalf("assets (run make web): %v", err)
+	}
+	return a
+}
+
+func errorPage(t *testing.T, status int) string {
+	t.Helper()
+	rd, err := web.NewRenderer(testAssets(t))
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := web.Chrome{SiteName: "Test Mirror", L: i18n.For(i18n.En), Loc: time.UTC, TZ: "UTC"}
 	var b bytes.Buffer
-	if err := rd.Error(&b, web.ErrorData{SiteName: "Test Mirror", Status: status, Title: title}); err != nil {
+	if err := rd.Error(&b, web.ErrorData{Chrome: c, Status: status}); err != nil {
 		t.Fatal(err)
 	}
 	return b.String()
@@ -190,7 +203,10 @@ func checkErrorResponse(t *testing.T, name string, rec *httptest.ResponseRecorde
 	if rec.Code != status {
 		t.Fatalf("%s: status %d, want %d", name, rec.Code, status)
 	}
-	want := errorPage(t, status, titles[status])
+	want := errorPage(t, status)
+	if h1 := "<h1>" + strconv.Itoa(status) + " " + titles[status] + "</h1>"; !strings.Contains(want, h1) {
+		t.Errorf("%s: generic page lacks %q", name, h1)
+	}
 	if got := rec.Body.String(); got != want {
 		t.Errorf("%s: body = %q, want generic page %q", name, got, want)
 	}
@@ -259,18 +275,18 @@ func TestNewHTTPServer(t *testing.T) {
 
 func TestNewValidates(t *testing.T) {
 	f := newFixture(t)
-	if _, err := New(Options{Resolver: f.res}); err == nil {
+	if _, err := New(Options{Resolver: f.res, Assets: testAssets(t)}); err == nil {
 		t.Error("New without Config succeeded")
 	}
-	if _, err := New(Options{Config: f.cfg}); err == nil {
+	if _, err := New(Options{Config: f.cfg, Assets: testAssets(t)}); err == nil {
 		t.Error("New without Resolver succeeded")
 	}
 	bad := *f.cfg
 	bad.TrustedProxies = []string{"not-a-cidr"}
-	if _, err := New(Options{Config: &bad, Resolver: f.res}); err == nil {
+	if _, err := New(Options{Config: &bad, Resolver: f.res, Assets: testAssets(t)}); err == nil {
 		t.Error("New with bad trusted_proxies succeeded")
 	}
-	h, err := New(Options{Config: f.cfg, Resolver: f.res}) // nil Logger is allowed
+	h, err := New(Options{Config: f.cfg, Resolver: f.res, Assets: testAssets(t)}) // nil Logger is allowed
 	if err != nil || h == nil {
 		t.Fatalf("New: %v", err)
 	}
