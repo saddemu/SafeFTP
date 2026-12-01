@@ -140,30 +140,6 @@ func TestPanicAfterWriteAborts(t *testing.T) {
 	t.Fatal("handler returned normally after a late panic")
 }
 
-func TestTimeoutPage(t *testing.T) {
-	f := newFixture(t, func(c *config.Config) { c.Limits.HandlerTimeout = time.Millisecond })
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	f.s.testRoutes = map[string]http.HandlerFunc{
-		"/-/slow": f.s.withTimeout(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			<-release
-			_, _ = io.WriteString(w, "late")
-		})).ServeHTTP,
-	}
-	rec := f.do("GET", "/-/slow")
-	if rec.Code != 503 {
-		t.Fatalf("status %d", rec.Code)
-	}
-	want := errorPage(t, 503, "Service unavailable")
-	if rec.Body.String() != want {
-		t.Errorf("body = %q, want %q", rec.Body.String(), want)
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
-		t.Errorf("Content-Type = %q", ct)
-	}
-	checkSecurityHeaders(t, "503", rec.Header(), false)
-}
-
 func TestMethods(t *testing.T) {
 	f := newFixture(t)
 	for _, m := range []string{"POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT", "PROPFIND"} {

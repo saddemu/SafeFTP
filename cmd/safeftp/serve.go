@@ -15,6 +15,8 @@ import (
 	"github.com/saddemu/safeftp/internal/config"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/server"
+	"github.com/saddemu/safeftp/internal/web"
+	webdist "github.com/saddemu/safeftp/web"
 )
 
 const (
@@ -76,7 +78,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	defer func() { _ = res.Close() }()
 
-	h, err := server.New(server.Options{Config: cfg, Resolver: res, Logger: logger, Version: version})
+	assets, err := web.LoadAssets(webdist.Dist, "dist")
+	if err != nil {
+		logger.Error("loading assets", "err", err)
+		return fail(errors.New("assets not built: run make web"))
+	}
+	h, err := server.New(server.Options{Config: cfg, Resolver: res, Logger: logger, Version: version, Assets: assets})
 	if err != nil {
 		return fail(err)
 	}

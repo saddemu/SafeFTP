@@ -11,6 +11,22 @@ pre-commit install    # run the hooks on every commit
 make test lint
 ```
 
+The frontend needs Node 26 (see `.nvmrc`):
+
+```sh
+npm ci --ignore-scripts          # always with --ignore-scripts
+make web lint-web                # build assets, Biome and tsc
+npx playwright install chromium webkit   # once, for the browser tests
+make e2e lhci
+```
+
+`make test` and `make build` run `make web` themselves. npm packages are
+devDependencies only, pinned to exact versions with a committed lockfile, and nothing
+from npm is shipped except the build output. The `dependency-review` workflow allows a
+few dev-only licences per package (BlueOak-1.0.0, PSF-2.0, and FSL-1.1-Apache-2.0 for
+`sentry`, pulled in by `@lhci/cli`); new exceptions need a reason in the workflow comment.
+The JetBrains Mono subset is reproduced with `scripts/subset-fonts.sh`.
+
 Dependabot does not cover pre-commit revisions. Update the hook pins with
 `uvx pre-commit autoupdate --freeze`. The `hadolint-docker` hook needs Docker
 once a Dockerfile exists.
@@ -63,7 +79,8 @@ them once.
 - [ ] Require a pull request: 0 approvals, dismiss stale approvals, require
       conversation resolution.
 - [ ] Required status checks (branch up to date): `go`, `secrets`,
-      `analyze (go)`, `dependency-review`.
+      `analyze (go)`, `dependency-review`, plus `web`, `e2e` and
+      `analyze (javascript-typescript)` once they have run on `main`.
 - [ ] Require code scanning results: CodeQL, High or higher.
 
 **Tag ruleset `release-tags`** (pattern `v*`)

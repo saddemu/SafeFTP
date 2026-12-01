@@ -1,0 +1,69 @@
+import { readFile } from "node:fs/promises";
+import { abs, expect, test } from "./fixtures";
+
+test.beforeEach(async ({ page }) => {
+	await page.goto("/");
+	// The project disables JavaScript: the "/" shortcut never runs.
+	await page.keyboard.press("/");
+	await expect(page.locator("#q")).not.toBeFocused();
+});
+
+test("navigation and pagination work without JavaScript", async ({ page }) => {
+	await page.locator("a.name", { hasText: "iso/" }).click();
+	await expect(page).toHaveURL(/\/iso\/$/);
+	await page.locator("a.name", { hasText: "linux/" }).click();
+	await expect(page).toHaveURL(/\/iso\/linux\/$/);
+	await page.locator("a.name", { hasText: "many/" }).click();
+	await expect(page.locator(".count")).toHaveText("501 items");
+	await page.getByRole("link", { name: "Next" }).click();
+	await expect(page).toHaveURL(/\/iso\/linux\/many\/\?page=2$/);
+	await expect(page.locator("tbody tr")).toHaveCount(1);
+	await page.getByRole("link", { name: "Previous" }).click();
+	await expect(page).toHaveURL(/\/iso\/linux\/many\/(\?page=1)?$/);
+	await expect(page.locator("tbody tr")).toHaveCount(500);
+	await page.locator("h1.crumbs a", { hasText: "linux" }).click();
+	await expect(page).toHaveURL(/\/iso\/linux\/$/);
+});
+
+test("the copy icon is a plain link to the absolute URL", async ({
+	page,
+	baseURL,
+}) => {
+	await page.goto("/iso/linux/");
+	const url = abs(baseURL, "/iso/linux/hello.txt");
+	const copy = page.locator("tr", { hasText: "hello.txt" }).locator("a.copy");
+	await expect(copy).toHaveAttribute("href", url);
+	await expect(copy).toHaveAccessibleName("Direct link to hello.txt");
+	const [download] = await Promise.all([
+		page.waitForEvent("download"),
+		copy.click(),
+	]);
+	// The plain link goes to the file, which the server sends as an attachment.
+	expect(download.url()).toBe(url);
+	await expect(copy).not.toHaveClass(/copied/);
+	await expect(page.locator("label.copy-fallback")).toHaveCount(0);
+});
+
+test("the download link works", async ({ page }) => {
+	await page.goto("/iso/linux/");
+	const dl = page.locator("tr", { hasText: "hello.txt" }).locator("a.dl");
+	const [download] = await Promise.all([
+		page.waitForEvent("download"),
+		dl.click(),
+	]);
+	expect(download.suggestedFilename()).toBe("hello.txt");
+	expect(await readFile(await download.path(), "utf8")).toBe("hello\n");
+});
+
+test("the search form is present with a submit button", async ({ page }) => {
+	const form = page.getByRole("search");
+	await expect(form).toHaveAttribute("action", "/-/search");
+	await expect(form).toHaveAttribute("method", "get");
+	await expect(
+		form.getByRole("searchbox", { name: "Search files" }),
+	).toHaveAttribute("name", "q");
+	await expect(form.getByRole("button", { name: "Search" })).toHaveAttribute(
+		"type",
+		"submit",
+	);
+});

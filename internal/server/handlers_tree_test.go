@@ -98,7 +98,8 @@ func TestListingPage(t *testing.T) {
 		`href="https://files.example.com/iso/linux/hello.txt"`,
 		`href="https://files.example.com/iso/linux/%C3%BC.iso"`,
 		`href="https://files.example.com/iso/linux/big.bin"`,
-		`<a href="/">/</a> / <a href="/iso/">iso</a> / <a href="/iso/linux/">linux</a>`,
+		`<span aria-hidden="true">/</span></a> <a href="/iso/"><bdi>iso</bdi></a> <span class="sep" aria-hidden="true">/</span> <a href="/iso/linux/"><bdi>linux</bdi></a> <span class="sep" aria-hidden="true">/</span></h1>`,
+		"<title>/ \u2068iso\u2069 / \u2068linux\u2069 / — ",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("listing lacks %s", want)
@@ -118,14 +119,15 @@ func TestListingPage(t *testing.T) {
 	for _, want := range []string{
 		`href="./inner.txt"`,
 		`href="https://files.example.com/iso/linux/a%20b/inner.txt"`,
-		`<a href="/iso/linux/a%20b/">a b</a>`,
+		`<a href="/iso/linux/a%20b/"><bdi>a b</bdi></a>`,
+		"<title>/ \u2068iso\u2069 / \u2068linux\u2069 / \u2068a b\u2069 / — ",
 	} {
 		if !strings.Contains(nested, want) {
 			t.Errorf("nested listing lacks %s", want)
 		}
 	}
 	root := f.do("GET", "/").Body.String()
-	for _, want := range []string{`href="./iso/"`, `href="./docs/"`, `<a href="/">/</a></h1>`} {
+	for _, want := range []string{`href="./iso/"`, `href="./docs/"`, `<span aria-hidden="true">/</span></a></h1>`} {
 		if !strings.Contains(root, want) {
 			t.Errorf("root listing lacks %s", want)
 		}
@@ -198,7 +200,7 @@ func TestListingPagination(t *testing.T) {
 func TestListingEmptyAndSinglePage(t *testing.T) {
 	f := newFixture(t)
 	rec := f.do("GET", "/iso/linux/empty/")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<p>0 items</p>") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<p class="count">0 items</p>`) {
 		t.Errorf("empty dir: %d, body %q", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), `rel="next"`) || strings.Contains(rec.Body.String(), `rel="prev"`) {
@@ -215,27 +217,29 @@ func TestListingEmptyAndSinglePage(t *testing.T) {
 }
 
 func TestListingTimeout(t *testing.T) {
-	// An already-expired deadline: TimeoutHandler answers 503 before the
-	// real listing handler (List + render on disk) can finish.
+	// An already-expired deadline: the listing stops and answers 503.
 	f := newFixture(t, func(c *config.Config) { c.Limits.HandlerTimeout = time.Nanosecond })
 	for _, m := range []string{"GET", "HEAD"} {
 		rec := f.do(m, "/iso/linux/")
 		if rec.Code != 503 {
 			t.Fatalf("%s: status %d, want 503", m, rec.Code)
 		}
-		// The recorder keeps what TimeoutHandler writes even for HEAD;
-		// net/http drops it on the wire (checked below).
-		want := errorPage(t, 503, "Service unavailable")
-		if rec.Body.String() != want {
+		want := errorPage(t, 503)
+		if m == "HEAD" {
+			if rec.Body.Len() != 0 {
+				t.Errorf("HEAD: body %q", rec.Body.String())
+			}
+		} else if rec.Body.String() != want {
 			t.Errorf("%s: body = %q, want %q", m, rec.Body.String(), want)
 		}
 		if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 			t.Errorf("%s: Content-Type = %q", m, ct)
 		}
-		for _, h := range []string{"Etag", "Content-Length"} {
-			if v := rec.Header().Get(h); v != "" {
-				t.Errorf("%s: listing header %s leaked into the 503: %q", m, h, v)
-			}
+		if v := rec.Header().Get("Etag"); v != "" {
+			t.Errorf("%s: listing ETag leaked into the 503: %q", m, v)
+		}
+		if v := rec.Header().Get("Content-Length"); v != strconv.Itoa(len(want)) {
+			t.Errorf("%s: Content-Length = %q, want %d", m, v, len(want))
 		}
 		if strings.Contains(rec.Body.String(), "hello.txt") {
 			t.Errorf("%s: partial listing in the 503", m)
@@ -313,7 +317,7 @@ func TestListingHEAD(t *testing.T) {
 	}
 	// HEAD on an error keeps the status and headers, without a body.
 	head := mustDo(t, ts, "HEAD", "/nope")
-	if head.status != 404 || len(head.body) != 0 || head.hdr.Get("Content-Length") != strconv.Itoa(len(errorPage(t, 404, "Not found"))) {
+	if head.status != 404 || len(head.body) != 0 || head.hdr.Get("Content-Length") != strconv.Itoa(len(errorPage(t, 404))) {
 		t.Errorf("HEAD 404: %d %q %v", head.status, head.body, head.hdr)
 	}
 }
@@ -330,6 +334,9 @@ func mustDo(t *testing.T, ts *httptest.Server, method, path string, hdr ...strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without an explicit value the transport would add gzip and hide
+	// Content-Length; tests compare raw bytes.
+	req.Header.Set("Accept-Encoding", "identity")
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}

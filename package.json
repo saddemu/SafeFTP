@@ -1,0 +1,25 @@
+{
+	"name": "safeftp-web",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=26"
+	},
+	"scripts": {
+		"build": "node web/build.mjs",
+		"lint": "biome ci .",
+		"test": "node --test test/e2e/css-guard.test.mjs",
+		"typecheck": "tsc --noEmit",
+		"e2e": "playwright test",
+		"lhci": "lhci autorun"
+	},
+	"devDependencies": {
+		"@axe-core/playwright": "4.14.1",
+		"@biomejs/biome": "2.6.9",
+		"@lhci/cli": "0.16.1",
+		"@playwright/test": "1.65.1",
+		"esbuild": "0.28.2",
+		"html-validate": "11.24.0",
+		"typescript": "7.0.2"
+	}
+}

@@ -9,7 +9,7 @@ TOOLS := go tool -modfile=tools/go.mod
 GOLANGCI := go tool -modfile=tools/golangci/go.mod golangci-lint
 RESOLVE_PKG := github.com/saddemu/safeftp/internal/resolve
 
-.PHONY: all tools fmt lint test fuzz scan build bench
+.PHONY: all tools fmt lint test fuzz scan build bench web lint-web web-repro e2e lhci
 
 all: lint test build
 
@@ -29,7 +29,39 @@ lint:
 	fi
 	bash scripts/check-ignores.sh
 
-test:
+node_modules: package-lock.json
+	npm ci --ignore-scripts
+	@touch node_modules
+
+web: node_modules
+	npm run build
+
+e2e: build web
+	npx playwright test
+
+# Lighthouse drives Playwright's chromium; reports stay on disk under .lighthouseci/.
+lhci: build
+	@set -euo pipefail; \
+	chrome="$$(node -e "import('playwright-core').then(m=>console.log(m.chromium.executablePath()))")"; \
+	test -n "$$chrome" || { echo "lhci: could not resolve the Playwright chromium path" >&2; exit 1; }; \
+	CHROME_PATH="$$chrome" npx lhci autorun
+
+lint-web: node_modules
+	npm run lint
+	npm run typecheck
+
+# Builds twice into scratch dirs under .cache (git-ignored) and diffs them: the build must be reproducible.
+web-repro: node_modules
+	@set -euo pipefail; \
+	for d in a b; do \
+		mkdir -p ".cache/web-repro/$$d"; \
+		touch ".cache/web-repro/$$d/.keep"; \
+		WEB_OUTDIR=".cache/web-repro/$$d" node web/build.mjs; \
+	done; \
+	diff -r .cache/web-repro/a .cache/web-repro/b; \
+	echo "web-repro: OK"
+
+test: web
 	go test -race -coverprofile=coverage.out ./...
 	@if compgen -G 'internal/resolve/*.go' >/dev/null; then \
 		bash scripts/coverage-gate.sh coverage.out $(RESOLVE_PKG) 90; \
@@ -53,7 +85,7 @@ scan:
 	$(TOOLS) govulncheck ./...
 	$(TOOLS) gitleaks git --redact --no-banner $$([ -f .gitleaks.toml ] && echo --config .gitleaks.toml)
 
-build:
+build: web
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X main.version=$(VERSION)" -o bin/safeftp ./cmd/safeftp
 
 bench:

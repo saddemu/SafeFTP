@@ -1,0 +1,109 @@
+// Starts bin/safeftp against a throwaway fixture tree for the e2e and Lighthouse runs.
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const port = process.env.PORT ?? "5899";
+const tree = mkdtempSync(join(tmpdir(), "safeftp-e2e-"));
+
+const linux = join(tree, "iso", "linux");
+const films = join(tree, "media", "films");
+mkdirSync(join(linux, "sub"), { recursive: true });
+mkdirSync(join(linux, "many"), { recursive: true });
+mkdirSync(films, { recursive: true });
+
+writeFileSync(join(linux, "hello.txt"), "hello\n");
+const big = Buffer.alloc(3 * 1024 * 1024);
+for (let i = 0; i < big.length; i++) big[i] = i % 251;
+writeFileSync(join(linux, "big.bin"), big);
+for (let i = 0; i <= 500; i++) {
+	writeFileSync(join(linux, "many", `f${String(i).padStart(3, "0")}.txt`), "");
+}
+
+writeFileSync(join(films, `${"a".repeat(251)}.txt`), "long\n");
+writeFileSync(join(films, "‮evil.txt"), "bidi\n");
+writeFileSync(join(films, 'a"b<script>.txt'), "quote\n");
+writeFileSync(join(films, "x->y.txt"), "arrow\n");
+
+const config = join(tree, "config.yaml");
+writeFileSync(
+	config,
+	[
+		'site_name: "SafeFTP E2E"',
+		`listen: 127.0.0.1:${port}`,
+		`base_url: http://127.0.0.1:${port}`,
+		"allow_insecure_base_url: true",
+		"timezone: Europe/Rome",
+		"language: auto",
+		"limits:",
+		"  html_rps: 1000",
+		"  html_burst: 1000",
+		"sections:",
+		"  - name: iso",
+		"    sources:",
+		"      - name: linux",
+		`        path: ${JSON.stringify(join(tree, "iso", "linux"))}`,
+		"  - name: media",
+		"    sources:",
+		"      - name: films",
+		`        path: ${JSON.stringify(films)}`,
+		"",
+	].join("\n"),
+);
+
+const child = spawn(
+	join(root, "bin", "safeftp"),
+	["serve", "-config", config],
+	{ stdio: ["ignore", "ignore", "pipe"] },
+);
+
+// Keep the server's log (stderr) out of the test output; show its tail only on failure.
+const maxLog = 64 * 1024;
+let log = "";
+child.stderr.on("data", (chunk) => {
+	log = (log + chunk).slice(-maxLog);
+});
+
+let cleaned = false;
+function cleanup() {
+	if (cleaned) return;
+	cleaned = true;
+	rmSync(tree, { recursive: true, force: true });
+}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+	process.on(sig, () => child.kill(sig));
+}
+child.on("exit", (code, signal) => {
+	cleanup();
+	// A crash or failed start shows the log; a stop by signal (the normal
+	// shutdown at the end of a run) does not.
+	if (code !== 0 && !signal) process.stderr.write(log);
+	process.exit(code ?? (signal ? 1 : 0));
+});
+// Announce readiness once the health check answers: Lighthouse CI waits for
+// this line on stdout (Playwright polls the health URL itself).
+const health = `http://127.0.0.1:${port}/-/healthz`;
+async function announceReady() {
+	for (let i = 0; i < 300 && !cleaned; i++) {
+		try {
+			const res = await fetch(health);
+			if (res.ok) {
+				process.stdout.write(`ready ${health}\n`);
+				return;
+			}
+		} catch {
+			// not listening yet
+		}
+		await new Promise((r) => setTimeout(r, 100));
+	}
+}
+void announceReady();
+
+child.on("error", (err) => {
+	console.error(`failed to start safeftp: ${err.message}`);
+	cleanup();
+	process.exit(1);
+});

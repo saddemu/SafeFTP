@@ -35,3 +35,9 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+      - id: biome
+        name: biome check
+        entry: npx --no-install biome check --no-errors-on-unmatched
+        language: system
+        types_or: [ts, css, json]
+        pass_filenames: true

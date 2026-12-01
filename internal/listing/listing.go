@@ -3,9 +3,12 @@
 package listing
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io/fs"
 	"slices"
 	"strings"
@@ -31,13 +34,18 @@ type Page struct {
 	ETag    string  // weak entity tag over this page's content
 }
 
-// ErrNotFound is returned for every failure; it never carries paths.
+// ErrNotFound is returned for every failure other than a done context; it
+// never carries paths.
 var ErrNotFound = resolve.ErrNotFound
 
 // List returns page (1-based) of the directory t, which must come from
 // res.Resolve. The site root lists sections and a section lists its sources,
 // both as directories with a zero ModTime. Any other target is read from disk.
-func List(res *resolve.Resolver, t resolve.Target, page, pageSize int, version string) (Page, error) {
+//
+// salt is mixed into the ETag; the caller puts everything that changes the
+// rendering into it. ctx is checked before the directory is opened and then every 64
+// entries; its error is returned wrapped, never as ErrNotFound.
+func List(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (Page, error) {
 	if page < 1 || pageSize < 1 || !t.Dir {
 		return Page{}, ErrNotFound
 	}
@@ -52,7 +60,10 @@ func List(res *resolve.Resolver, t resolve.Target, page, pageSize int, version s
 		}
 		all = virtual(res.Sources(t.Section))
 	default:
-		if all, err = readDir(res, t); err != nil {
+		if all, err = readDir(ctx, res, t); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				return Page{}, err
+			}
 			return Page{}, ErrNotFound
 		}
 		sortEntries(all)
@@ -71,7 +82,7 @@ func List(res *resolve.Resolver, t resolve.Target, page, pageSize int, version s
 		Total:   total,
 		Page:    page,
 		Pages:   pages,
-		ETag:    etag(version, page, pageSize, total, entries),
+		ETag:    etag(salt, page, pageSize, total, entries),
 	}, nil
 }
 
@@ -84,7 +95,10 @@ func virtual(names []string) []Entry {
 	return out
 }
 
-func readDir(res *resolve.Resolver, t resolve.Target) ([]Entry, error) {
+func readDir(ctx context.Context, res *resolve.Resolver, t resolve.Target) ([]Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("listing: %w", err)
+	}
 	f, err := res.Open(t)
 	if err != nil {
 		return nil, ErrNotFound
@@ -99,7 +113,12 @@ func readDir(res *resolve.Resolver, t resolve.Target) ([]Entry, error) {
 		return nil, ErrNotFound
 	}
 	out := make([]Entry, 0, len(des))
-	for _, de := range des {
+	for i, de := range des {
+		if i%64 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("listing: %w", err)
+			}
+		}
 		name := de.Name()
 		fi, err := de.Info()
 		if err != nil || !res.Eligible(name, fi.Mode()) {
@@ -138,14 +157,14 @@ func sortEntries(es []Entry) {
 
 // etag hashes a length-prefixed binary encoding, so no name can imitate a
 // field boundary.
-func etag(version string, page, pageSize, total int, entries []Entry) string {
+func etag(salt string, page, pageSize, total int, entries []Entry) string {
 	h := sha256.New()
 	u := func(v int64) { _ = binary.Write(h, binary.BigEndian, v) }
 	s := func(v string) {
 		u(int64(len(v)))
 		_, _ = h.Write([]byte(v))
 	}
-	s(version)
+	s(salt)
 	u(int64(page))
 	u(int64(pageSize))
 	u(int64(total))
@@ -158,7 +177,12 @@ func etag(version string, page, pageSize, total int, entries []Entry) string {
 			u(0)
 		}
 		u(e.Size)
-		u(e.ModTime.UnixNano())
+		// The zero time (virtual levels) has no meaningful UnixNano.
+		if e.ModTime.IsZero() {
+			u(0)
+		} else {
+			u(e.ModTime.UnixNano())
+		}
 	}
 	sum := h.Sum(nil)
 	return `W/"` + base64.RawURLEncoding.EncodeToString(sum)[:22] + `"`

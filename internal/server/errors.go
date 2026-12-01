@@ -4,29 +4,30 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/saddemu/safeftp/internal/web"
 )
 
 const htmlType = "text/html; charset=utf-8"
 
-// errorTitles are the only titles a client ever sees on an error page.
-var errorTitles = map[int]string{
-	http.StatusNotFound:                     "Not found",
-	http.StatusMethodNotAllowed:             "Method not allowed",
-	http.StatusRequestedRangeNotSatisfiable: "Range not satisfiable",
-	http.StatusTooManyRequests:              "Too many requests",
-	http.StatusInternalServerError:          "Internal server error",
-	http.StatusServiceUnavailable:           "Service unavailable",
+// errorStatuses are the statuses that have a generic page; their titles
+// come from the i18n catalog.
+var errorStatuses = []int{
+	http.StatusNotFound,
+	http.StatusMethodNotAllowed,
+	http.StatusRequestedRangeNotSatisfiable,
+	http.StatusTooManyRequests,
+	http.StatusInternalServerError,
+	http.StatusServiceUnavailable,
 }
 
-// renderErrorPages renders every generic page once at startup.
-func renderErrorPages(rd *web.Renderer, siteName string) (map[int][]byte, error) {
-	pages := make(map[int][]byte, len(errorTitles))
-	for status, title := range errorTitles {
+// renderErrorPages renders every generic page once at startup, in the
+// language of c.
+func renderErrorPages(rd *web.Renderer, c web.Chrome) (map[int][]byte, error) {
+	pages := make(map[int][]byte, len(errorStatuses))
+	for _, status := range errorStatuses {
 		var b bytes.Buffer
-		if err := rd.Error(&b, web.ErrorData{SiteName: siteName, Status: status, Title: title}); err != nil {
+		if err := rd.Error(&b, web.ErrorData{Chrome: c, Status: status}); err != nil {
 			return nil, fmt.Errorf("render %d page: %w", status, err)
 		}
 		pages[status] = b.Bytes()
@@ -47,14 +48,13 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, status int, 
 			h.Set(kv[i], kv[i+1])
 		}
 	}
-	body := s.pages[status]
-	if body != nil {
-		h.Set("Content-Type", htmlType)
-	}
+	body := s.pages[s.lang(r)][status]
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(status)
-	if r.Method != http.MethodHead && len(body) > 0 {
-		_, _ = w.Write(body)
+	if body != nil {
+		s.vary(h)
+		s.writeHTML(w, r, status, body)
+		return
 	}
+	h.Set("Content-Length", "0")
+	w.WriteHeader(status)
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/i18n"
+	"github.com/saddemu/safeftp/internal/listing"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/web"
 )
@@ -22,18 +25,25 @@ type Options struct {
 	Resolver *resolve.Resolver
 	Logger   *slog.Logger // nil means slog.Default()
 	Version  string       // build version, feeds listing ETag
+	Assets   *web.Assets  // built front-end files; required
 }
 
 type server struct {
-	cfg      *config.Config
-	res      *resolve.Resolver
-	log      *slog.Logger
-	version  string
-	render   *web.Renderer
-	pages    map[int][]byte // generic error pages, rendered once
-	clientIP ClientIPFunc
-	html     *RateLimiter
-	dl       *DownloadLimiter
+	cfg       *config.Config
+	res       *resolve.Resolver
+	log       *slog.Logger
+	version   string
+	render    *web.Renderer
+	assets    *web.Assets
+	loc       *time.Location
+	renderKey string                       // render inputs other than directory and language
+	pages     map[i18n.Lang]map[int][]byte // generic error pages, rendered once per language
+	clientIP  ClientIPFunc
+	html      *RateLimiter
+	dl        *DownloadLimiter
+
+	// list is listing.List; tests replace it to inject failures.
+	list func(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (listing.Page, error)
 
 	// testRoutes holds test-only handlers for exact /-/ paths; nil in
 	// production.
@@ -54,13 +64,20 @@ func newServer(o Options) (*server, error) {
 	if o.Config == nil || o.Resolver == nil {
 		return nil, errors.New("server: Config and Resolver are required")
 	}
+	if o.Assets == nil {
+		return nil, errors.New("server: Assets are required")
+	}
 	trusted, err := ParsePrefixes(o.Config.TrustedProxies)
 	if err != nil {
 		return nil, fmt.Errorf("server: %w", err)
 	}
-	rd, err := web.NewRenderer()
+	rd, err := web.NewRenderer(o.Assets)
 	if err != nil {
 		return nil, fmt.Errorf("server: %w", err)
+	}
+	loc, err := time.LoadLocation(o.Config.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("server: timezone: %w", err)
 	}
 	logger := o.Logger
 	if logger == nil {
@@ -72,12 +89,20 @@ func newServer(o Options) (*server, error) {
 		log:      logger,
 		version:  o.Version,
 		render:   rd,
+		loc:      loc,
+		assets:   o.Assets,
+		list:     listing.List,
 		clientIP: NewClientIP(trusted),
 		html:     NewRateLimiter(o.Config.Limits.HTMLRPS, o.Config.Limits.HTMLBurst),
 		dl:       NewDownloadLimiter(o.Config.Limits.DownloadsPerIP, o.Config.Limits.DownloadsTotal),
 	}
-	if s.pages, err = renderErrorPages(rd, o.Config.SiteName); err != nil {
-		return nil, fmt.Errorf("server: %w", err)
+	s.renderKey = computeRenderKey(o.Version, o.Config.SiteName, o.Resolver.Sections(),
+		o.Config.BaseURL, o.Config.Timezone, o.Assets.Digest())
+	s.pages = make(map[i18n.Lang]map[int][]byte, len(langs))
+	for _, l := range langs {
+		if s.pages[l], err = renderErrorPages(rd, s.chromeFor(l)); err != nil {
+			return nil, fmt.Errorf("server: %w", err)
+		}
 	}
 	return s, nil
 }
@@ -122,8 +147,12 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		h(w, r)
 		return
 	}
+	if strings.HasPrefix(raw, staticPrefix) {
+		s.static(w, r, raw)
+		return
+	}
 	if strings.HasPrefix(raw, "/-/") {
-		// Static assets, search and sums arrive in later milestones.
+		// Search and sums arrive in later milestones.
 		s.treeNotFound(w, r, raw, nil)
 		return
 	}

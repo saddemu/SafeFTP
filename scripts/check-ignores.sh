@@ -18,5 +18,10 @@ for p in .env.example config.yaml.example web/dist/.keep; do
     fail=1
   fi
 done
+# The go ignore directive keeps Go code shipped inside npm packages out of every ./... pattern.
+if go list ./... 2>/dev/null | grep -q node_modules; then
+  echo "FAIL: go list ./... includes node_modules (go.mod needs 'ignore ./node_modules')"
+  fail=1
+fi
 [ "$fail" -eq 0 ] && echo "check-ignores: OK"
 exit "$fail"

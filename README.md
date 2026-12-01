@@ -11,9 +11,17 @@ TODO(M7)
 ## Running locally
 
 ```sh
-make build
+make web      # frontend assets; needs Node 26 (see .nvmrc)
+make build    # also runs `make web`
 ./bin/safeftp serve -config <your config>
 ```
+
+`make web` runs `npm ci --ignore-scripts` and bundles the CSS, TypeScript and fonts into
+`web/dist`, which the Go binary embeds. Node is a build-time tool only; the binary and the
+runtime image contain no Node. `make web-repro` checks that the build is reproducible.
+
+The browser tests (`make e2e`, `make lhci`) need Playwright browsers once:
+`npx playwright install chromium webkit`.
 
 The example config (`examples/config.yaml.example`) points at `/data/...`; those directories
 must exist (or edit the paths). The example uses `listen: ":5803"` for containers; for local
@@ -29,6 +37,13 @@ proxy such as nginx (examples will land in `examples/` in M6).
 ## Configuration
 
 TODO(M7)
+
+### Interface language
+
+The UI is available in English and Italian. `language: auto` (the default) picks one per
+request from `Accept-Language` and falls back to English. Set `language: en` or
+`language: it` to force one for every visitor. With `auto`, HTML responses carry
+`Vary: Accept-Language`.
 
 ## Downloading
 

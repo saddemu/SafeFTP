@@ -25,7 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Attack corpus of malicious requests (`test/attack`).
 - `base_url` is normalised on load.
 - Hidden section/source names and fold-unsound hidden patterns are rejected.
+- Accessible, JavaScript-optional HTML UI: listing and error pages, skip link, labelled table
+  region, dates in the configured `timezone`, copy-link (Clipboard API, with a read-only input
+  fallback), `/` shortcut, and a search form that targets `/-/search` (404 until M4).
+- English and Italian UI (`language: auto|en|it`); `Accept-Language` matching with
+  `golang.org/x/text/language`; error pages pre-rendered per language.
+- Fingerprinted frontend assets under `/-/static/` (esbuild content hashes, `manifest.json`,
+  `.br`/`.gz` for CSS, JS and SVG), embedded by the `web` Go package and served from memory
+  with immutable caching and `br`/`gzip`/identity negotiation.
+- JetBrains Mono (OFL-1.1) subset fonts, reproduced by `scripts/subset-fonts.sh`.
+- Frontend toolchain: Biome, `tsc --noEmit`, `make web`, `make web-repro`, `make lint-web`.
+- Browser tests: `make e2e` (Playwright on chromium, webkit and chromium without
+  JavaScript, with axe and html-validate) and `make lhci` (Lighthouse accessibility and
+  best-practices >= 0.95, CLS <= 0.01).
+- CI jobs `web` and `e2e`, and CodeQL `analyze (javascript-typescript)`.
 
 ### Changed
 
+- `http.TimeoutHandler` is replaced by a context deadline (`handler_timeout`) checked
+  cooperatively by the listing code; a deadline or cancellation gives the generic 503.
+- HTML responses of 1 KiB or more are gzip-compressed when the client accepts it
+  (`Vary: Accept-Encoding`); downloads are never compressed.
+- The listing ETag now varies with the language and the rendering configuration.
 - Stricter `base_url` validation: userinfo, path/query/fragment, non-ASCII or percent-encoded hosts, IPv6 zones and out-of-range ports are rejected.

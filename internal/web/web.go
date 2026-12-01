@@ -1,18 +1,22 @@
 // Package web renders the minimal, accessible server-side HTML pages.
 // Templates use html/template only, so every value is contextually escaped.
-// Pages contain no scripts, styles or external resources (CSP forbids them);
-// presentation arrives with M3.
+// Pages carry no inline scripts or styles (CSP forbids them); presentation
+// and behaviour come from the fingerprinted /-/static assets.
 package web
 
 import (
 	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"math"
 	"net/url"
+	"strconv"
 	"time"
+
+	"github.com/saddemu/safeftp/internal/i18n"
 )
 
 //go:embed templates/*.html
@@ -34,54 +38,82 @@ type Row struct {
 	CopyURL string // absolute: BaseURL + escaped path (files only)
 }
 
+// Chrome is the page frame shared by every page: site identity, language
+// catalog, time zone and navigation.
+type Chrome struct {
+	SiteName string
+	// Title is the human path such as "/ media / film /", or "" on home.
+	Title string
+	L     *i18n.Catalog
+	Loc   *time.Location
+	// TZ is the zone label shown in the Modified column header.
+	TZ       string
+	Sections []string // nav
+	Active   string   // active section or ""
+}
+
 // IndexData is the view model of a directory/section listing.
 type IndexData struct {
-	SiteName           string
-	Sections           []string // nav
-	Active             string   // active section or ""
+	Chrome
 	Crumbs             []Crumb
 	Rows               []Row
-	Total, Page, Pages int
+	Total, PageNum     int
+	Pages              int
 	PrevHref, NextHref string // "" when absent; "?page=N"
 }
 
-// ErrorData is the view model of the generic error page.
+// ErrorData is the view model of the generic error page. The title is the
+// fixed catalog string for Status, never request or filesystem data.
 type ErrorData struct {
-	SiteName string
-	Status   int
-	// Title must be a fixed, generic string; never derived from request or
-	// filesystem data.
-	Title string
+	Chrome
+	Status int
 }
+
+// ErrorTitle is the catalog title of the status.
+func (e ErrorData) ErrorTitle() string { return e.L.T("error." + strconv.Itoa(e.Status)) }
 
 // Renderer holds the templates, parsed once at startup.
 type Renderer struct {
-	index *template.Template
-	err   *template.Template
+	index  *template.Template
+	err    *template.Template
+	assets *Assets
 }
 
-var funcs = template.FuncMap{
-	"humanSize":   HumanSize,
-	"isoTime":     isoTime,
-	"pathEscape":  url.PathEscape,
-	"displayTime": displayTime,
+func (r *Renderer) funcs() template.FuncMap {
+	return template.FuncMap{
+		"asset": func(name string) (string, error) {
+			u := r.assets.URL(name)
+			if u == "" {
+				return "", fmt.Errorf("unknown asset %q", name)
+			}
+			return u, nil
+		},
+		"humanSize":  HumanSize,
+		"isoTime":    isoTime,
+		"pathEscape": url.PathEscape,
+	}
 }
 
-func parse(page string) (*template.Template, error) {
-	return template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/"+page)
+func (r *Renderer) parse(page string) (*template.Template, error) {
+	return template.New("layout.html").Funcs(r.funcs()).ParseFS(templateFS,
+		"templates/layout.html", "templates/icons.html", "templates/"+page)
 }
 
-// NewRenderer parses the embedded templates.
-func NewRenderer() (*Renderer, error) {
-	idx, err := parse("index.html")
-	if err != nil {
+// NewRenderer parses the embedded templates; a is the asset set whose
+// hashed URLs the pages link to.
+func NewRenderer(a *Assets) (*Renderer, error) {
+	if a == nil {
+		return nil, errors.New("web: assets are required")
+	}
+	r := &Renderer{assets: a}
+	var err error
+	if r.index, err = r.parse("index.html"); err != nil {
 		return nil, fmt.Errorf("web: parse index: %w", err)
 	}
-	er, err := parse("error.html")
-	if err != nil {
+	if r.err, err = r.parse("error.html"); err != nil {
 		return nil, fmt.Errorf("web: parse error: %w", err)
 	}
-	return &Renderer{index: idx, err: er}, nil
+	return r, nil
 }
 
 // Index renders a listing page. Nothing is written to w on error.
@@ -119,6 +151,4 @@ func HumanSize(n int64) string {
 	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
-func displayTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") }
-
-func isoTime(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+func isoTime(t time.Time, loc *time.Location) string { return t.In(loc).Format(time.RFC3339) }
