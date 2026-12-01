@@ -212,7 +212,7 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
 - Any status >= 400 produced inside `ServeContent` (416, 412, ...) is intercepted and
   rendered as the generic error page, or an empty body for statuses that have no page
   (e.g. 412), with the same security headers.
-- No compression, no `WriteTimeout`. Downloads are bounded by connection caps (3.8), not time.
+- Never compressed (`Accept-Encoding` is ignored), no `WriteTimeout`. Downloads are bounded by connection caps (3.8), not time.
 
 ### 3.6 HTML UI (`internal/web`, `web/`)
 
@@ -220,32 +220,55 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
   Every template is parsed at startup from `embed.FS`; parse errors are fatal.
 - Filenames render inside `<bdi>` so bidi controls cannot reorder surrounding text;
   `title` carries the full name (auto-escaped attribute context).
+- Accessible names (copy and download links) are visually hidden text containing the
+  `<bdi>`-wrapped file name, not `aria-label`, so the name stays isolated for screen readers.
+  `<title>` segments have bidi controls stripped and are wrapped in FSI/PDI. A skip link
+  precedes the header. The table wrapper is a `<section>` labelled by the `<h1>` (a region
+  landmark that is keyboard-scrollable). "Copied" is announced through one page-level
+  `role=status` region; the visual tooltip is `aria-hidden`.
+- The search form targets `/-/search`, which answers 404 until M4. The `SHA256SUMS` footer
+  text has no link until M5.
 - Copy-link uses `base_url` + escaped path. URLs never depend on the `Host` header.
-- Dates: `<time datetime="RFC3339">` plus a localized absolute string, formatted
-  server-side in `timezone` (default `UTC`; `time/tzdata` embedded).
+- Dates: `<time datetime="RFC3339">` plus an absolute string `<day> <mon> <year> HH:MM`
+  (month name localized), formatted server-side in `timezone` (default `UTC`; `time/tzdata`
+  embedded). The zone name is shown once, in the column header.
 - i18n: `internal/i18n/{en,it}.json` embedded; language from config (`language: auto|en|it`)
-  or `Accept-Language` (header truncated to 256 bytes, matched with `golang.org/x/text/language`);
-  responses set `Vary: Accept-Language`.
-- Assets: `web/src/*.ts` (strict) and `web/src/app.css`, bundled by esbuild into
-  `web/dist/` with content-hash names, a `manifest.json`, and `.br`/`.gz` siblings
-  produced by Node's zlib at build time. Go embeds `web/dist`. Served with
-  `Cache-Control: public, max-age=31536000, immutable`, negotiated on `Accept-Encoding`,
-  `Vary: Accept-Encoding`.
-- Dynamic HTML is gzip-compressed in-process (stdlib) when accepted. Pages carry no secrets, so BREACH does not apply.
+  or `Accept-Language` (header truncated to 256 bytes, then matched with
+  `golang.org/x/text/language`; a header cut into a malformed tag falls back to English).
+  `Vary: Accept-Language` is set on HTML only when `language: auto`. Error pages are
+  pre-rendered per language at startup.
+- Assets: `web/src/*.ts` (strict) and `web/src/app.css`, bundled by esbuild (`web/build.mjs`)
+  into `web/dist/` with content-hash names (8-character base32) and a `manifest.json`.
+  `.br`/`.gz` siblings are produced at build time for CSS, JS and SVG only (fonts are
+  already compressed). The Go package `github.com/saddemu/safeftp/web` embeds `web/dist`;
+  `internal/web` reads the manifest. `make web` needs Node 26 and `npm ci --ignore-scripts`;
+  `make web-repro` builds twice and diffs.
+- `/-/static/<file>` is served from memory by exact hashed name only (no filesystem lookup,
+  no directory listing). `Cache-Control: public, max-age=31536000, immutable`,
+  `Vary: Accept-Encoding`; encoding is chosen br > gzip > identity with strict RFC 9110
+  qvalues and sticky refusals (an encoding refused with `q=0`, directly or via `*`, is never
+  sent). `Range` is ignored and there is no ETag, since the name is the version. A found
+  asset is not rate-limited; a miss is the generic 404 and is rate-limited like any other.
+- Dynamic HTML is gzip-compressed in-process (stdlib) when accepted and the body is at least
+  1 KiB (the generic error pages are about 1.2 KB, so they compress too), with
+  `Vary: Accept-Encoding`. The weak listing ETag is shared across encodings and is salted by
+  a render key (version, `site_name`, sections, `base_url`, `timezone`, asset digest) and the
+  language. Pages carry no secrets, so BREACH does not apply.
 - JS modules (all optional; the page is complete without them):
   - `shortcuts.ts`: `/` focuses search unless focus is in a field.
   - `copy-link.ts`: Clipboard API with feature detection. On failure it reveals a
     pre-selected read-only input with the URL. Icon morph and "copied" tooltip last 1.5 s.
-  - `live-search.ts`: 150 ms debounce, `AbortController`, JSON results rendered with
+  - `live-search.ts` (M4): 150 ms debounce, `AbortController`, JSON results rendered with
     `createElement`/`textContent` only.
 - **Trusted Types:** CSP adds `require-trusted-types-for 'script'; trusted-types 'none'`.
   No code needs a sink, so no policy exists. Chromium and Safari ≥ 26 enforce it;
   older WebKit ignores the directive harmlessly. Verified by Playwright on both engines.
 - Fonts: JetBrains Mono 400/500/700, subset to Basic Latin + Latin-1 Supplement +
   Latin Extended-A + needed punctuation and arrows. Subsetting is done once by
-  `scripts/subset-fonts.sh` (pyftsubset) and the woff2 files are committed with
-  `web/fonts/OFL.txt`. `font-display: swap` plus metric-compatible fallback
-  (`size-adjust`) keeps CLS ≈ 0.
+  `scripts/subset-fonts.sh` (pyftsubset, JetBrains Mono v2.304 from a sha256-pinned zip)
+  and the woff2 files are committed with `web/fonts/OFL.txt`; `NOTICE` carries the
+  attribution. `font-display: swap` plus metric-compatible fallback (`size-adjust`) keeps
+  CLS ≈ 0.
 - Motion: only `transform`/`opacity`, 120–200 ms ease-out; `@view-transition { navigation: auto; }`;
   everything gated by `@media (prefers-reduced-motion: no-preference)`.
 
@@ -279,16 +302,23 @@ Tests are written first; fuzz the query parser; coverage ≥ 90%.
   - `ReadHeaderTimeout: 10s`, `ReadTimeout: 30s` (GET/HEAD have no body);
   - `IdleTimeout: 120s`, `MaxHeaderBytes: 16 KiB`;
   - no `WriteTimeout`.
-- HTML, search and sums handlers run under `http.TimeoutHandler` (default 10s).
+- There is no `http.TimeoutHandler`. `limits.handler_timeout` (default 10s) is a context
+  deadline on HTML, search and sums requests. `listing.List` checks it cooperatively: before
+  opening the directory, at entry 0 and every 64 entries. A blocking `ReadDir` on a stalled
+  filesystem (for example a hung NFS mount under `/mnt/data`) is **not** interrupted; the
+  deadline only takes effect once it returns. `DeadlineExceeded` and `Canceled` give the
+  generic 503. A hung mount therefore holds the client connection past the deadline
+  (threat model R11): set nginx `proxy_read_timeout` and `proxy_connect_timeout`.
+  Panics are no longer converted by `TimeoutHandler`, so they keep their stack.
 - Methods: `GET` and `HEAD` only; anything else gets `405` with `Allow: GET, HEAD` and the
   generic body. Requests with a body (`Content-Length > 0` or chunked) are rejected with 405 as well,
   with `Connection: close`, so the unread body cannot be parsed as a pipelined request.
 - `DisableGeneralOptionsHandler: true`, so `OPTIONS *` is not answered by `net/http`.
-- When the `TimeoutHandler` fires it returns `503` with the generic error page.
 - Errors generated by `net/http` itself (400, 431, 501, 505) have fixed bodies without
   reflection but lack our security headers (residual R9). Over-long targets give 431 or our 404.
-- `http.TimeoutHandler` answers 503 when the client half-closes the connection before the
-  listing is written (nginx does not half-close upstream).
+- A client that half-closes the connection cancels the request context; a listing in
+  progress then fails with the generic 503 at its next deadline check (nginx does not
+  half-close upstream).
 - After `ReadTimeout` (30 s) `net/http` may cancel `r.Context()` during a long response, so
   download-path code must not depend on `r.Context()` (relevant for M5 hashing/digests).
 - Security headers on **every** response, downloads included:
@@ -395,7 +425,11 @@ SIGINT/SIGTERM, then shuts down gracefully. `healthcheck [-url <url>]` (default
 ### Frontend (devDependencies only, nothing shipped from npm)
 
 `esbuild`, `typescript`, `@biomejs/biome`, `@playwright/test`, `@axe-core/playwright`,
-`html-validate`, `@lhci/cli`. Lockfile committed; `npm ci --ignore-scripts` in CI.
+`html-validate`, `@lhci/cli`. Lockfile committed; `npm ci --ignore-scripts` in CI and in
+the Makefile. `go.mod` carries `ignore ./node_modules` so Go files inside npm packages are
+never built or tested. Node 26 is needed to build; the dependency-review workflow allows a
+few dev-only licences per package (BlueOak-1.0.0, PSF-2.0, FSL-1.1-Apache-2.0 for
+`sentry` via `@lhci/cli`).
 
 ### Images
 
@@ -417,9 +451,9 @@ All images are pinned by digest and kept current by Dependabot.
 │   ├── integrity/               hash cache, hasher, sums, minisign
 │   ├── scanner/                 periodic walk, feeds search + integrity
 │   ├── server/                  router, handlers, middleware, limits, realip
-│   ├── web/                     templates, embed of web/dist, asset manifest
+│   ├── web/                     templates, asset manifest lookup
 │   └── i18n/                    en.json, it.json
-├── web/
+├── web/                         Go package `github.com/saddemu/safeftp/web` (embed.go, embeds dist/)
 │   ├── src/                     *.ts, app.css
 │   ├── fonts/                   JetBrains Mono subsets (woff2) + OFL.txt
 │   ├── build.mjs                esbuild + fingerprint + br/gzip

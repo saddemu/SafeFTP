@@ -50,6 +50,7 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | S8 | Client-side JS | JSON search results, clipboard |
 | S9 | Build and release pipeline | Workflows, dependencies, images |
 | S10 | Logs | Values derived from user input |
+| S11 | Static assets | `/-/static/<file>` path, `Accept-Encoding` |
 
 ## 5. Threats and mitigations
 
@@ -88,13 +89,18 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | Oversized headers, slow headers (Slowloris) | `MaxHeaderBytes 16 KiB`, `ReadHeaderTimeout 10s`, `ReadTimeout 30s` |
 | Pipelined request smuggled behind a refused request body | 405 for any request with a body sets `Connection: close`, so leftover bytes are never parsed as a request |
 | Range parser divergence between our guard and `ServeContent` | The guard mirrors Go's `parseRange` (comma count, unparseable multi-spec, zero suffix, `+`, CR/LF); differential fuzz target |
-| Huge `Accept-Language` / `q` | Truncated or rejected (`q` limited to 100 runes and 8 tokens) |
+| Huge search `q` parameter | Truncated or rejected (`q` limited to 100 runes and 8 tokens) |
+| Hostile or huge `Accept-Language` | Truncated to 256 bytes and passed only to the `x/text/language` matcher, which selects `en` or `it`; the value is never echoed, logged or used in a path. Garbage, `*`, `q=0` and over-long headers fall back to English. |
+| Hostile `Accept-Encoding` | Parsed with strict RFC 9110 qvalues; an encoding the client refused is never sent. Only HTML (gzip, from 1 KiB) and `/-/static/` assets are ever compressed; downloads never are, with any header. |
+| Probing `/-/static/` | Lookup is by exact name in the in-memory manifest built at startup: no filesystem access, no traversal, no listing. `Range` is ignored. Misses are the generic 404 and are rate-limited. |
+| Clipboard misuse by the page script | Copy-link writes only on a user gesture and never reads the clipboard (`Permissions-Policy: clipboard-write=(self)` only); on failure it shows the URL in a read-only input. |
+| BREACH (compression oracle) | Not applicable: compressed pages contain no secrets, tokens or per-user reflected input. |
 
 ### 5.4 Denial of service (T2 → A6)
 
 | Threat | Mitigation | Residual |
 |---|---|---|
-| Request floods on HTML, search and sums | Per-IP token bucket, `TimeoutHandler`, small in-memory index | Distributed floods: nginx `limit_req`/`limit_conn` or a CDN (R2) |
+| Request floods on HTML, search and sums | Per-IP token bucket, handler context deadline (`handler_timeout`, checked cooperatively; a `ReadDir` blocked on a hung filesystem is not interrupted, see R11), small in-memory index | Distributed floods: nginx `limit_req`/`limit_conn` or a CDN (R2); hung mounts (R11) |
 | Connection exhaustion with many downloads | `downloads_per_ip` (16) and `downloads_total` (128), 429 + `Retry-After` | — |
 | Slow-read clients holding download slots | Slot caps bound the damage. nginx `send_timeout` drops stalled clients, which releases the upstream connection. TCP keepalive. | No per-connection progress watchdog, because wrapping the file would disable `sendfile` (R3) |
 | Search CPU | 1,000-entry index; substring match is O(n·tokens); 200-result cap | — |
@@ -126,7 +132,7 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | Threat | Mitigation |
 |---|---|
 | Malicious or vulnerable Go module | Three runtime deps (all `golang.org/x` or the YAML maintainers' module); govulncheck; Dependabot; dependency review on PRs |
-| Malicious npm package executing at install | npm is dev-only, nothing is shipped; `npm ci --ignore-scripts`; lockfile committed; Playwright browsers installed via its CLI |
+| Malicious npm package executing at install | npm packages are devDependencies only with exact versions; `npm ci --ignore-scripts` everywhere; `go.mod` has `ignore ./node_modules` (checked by `make lint`), so Go code shipped inside an npm package is never built, tested or linted by `./...`; lockfile committed; nothing from npm is shipped except the esbuild output (the binary embeds only `web/dist`); Playwright browsers installed via its CLI. `dependency-review` allows a few dev-only licences per package (BlueOak-1.0.0, PSF-2.0, FSL-1.1-Apache-2.0 `sentry` via `@lhci/cli`). |
 | Compromised GitHub Action | Actions pinned by SHA; `permissions: {}` by default; harden-runner; Scorecard |
 | Tampered image | Built only in CI on tags; cosign keyless signature; SBOM and provenance attestations; reproducible flags; distroless base pinned by digest |
 | Base-image CVEs | Trivy fails CI on HIGH/CRITICAL; Dependabot bumps digests |
@@ -153,6 +159,7 @@ Restricting egress is left to the operator (R5).
 | R8 | Folded hidden matching is not sound for negated classes / `?` with length-changing folds | Mitigated: `resolve.New` rejects such patterns |
 | R9 | `net/http`'s own 400/431/501/505 responses lack our security headers | Fixed bodies, no reflection of input; accept |
 | R10 | Rate-limiter table saturation: the HTML limiter holds at most 65,536 keys (IPv6 keyed by /64). An attacker controlling an IPv6 /48 (65,536 /64s) who sends one request per /64 every < 10 minutes (~110 rps) keeps every entry fresh; new visitors then get 429 on listings and 404s until entries age out (known download URLs keep working). | Rate-limit at the edge: nginx `limit_req` keyed per /48 for IPv6 (a `map` on `$binary_remote_addr` prefix or `$remote_addr` regex), or a CDN. A shared overflow bucket or coarser keys are a candidate for M7 after benchmarks. |
+| R11 | Hung filesystem during listing: with `http.TimeoutHandler` removed, a blocking `ReadDir` on a stalled mount (for example NFS under `/mnt/data`) is not interrupted by `handler_timeout`; the client connection is held past the deadline instead of being answered with 503. | Set nginx `proxy_read_timeout` and `proxy_connect_timeout` at the edge so stalled upstream requests are dropped, and keep mounts healthy (monitoring, `soft`/`timeo` NFS options). |
 
 ## 7. Review checklist (final milestone)
 

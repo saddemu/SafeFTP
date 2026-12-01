@@ -20,6 +20,10 @@ const minRescanInterval = 30 * time.Second
 
 // Validate runs the pure checks and returns one error per problem, joined.
 // Messages identify sources by name and never include filesystem paths.
+//
+// Validate does not normalise base_url: only Parse does. A Config built by hand
+// must therefore carry an already-normalised origin (lower-case scheme and host,
+// no path, no default port).
 func (c *Config) Validate() error {
 	var errs []error
 	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
