@@ -24,12 +24,13 @@ func writeConfig(t *testing.T) string {
 	cfg := fmt.Sprintf(`site_name: Test
 base_url: https://files.example.com
 listen: 127.0.0.1:5803
+cache_dir: %s
 sections:
   - name: docs
     sources:
       - name: main
         path: %s
-`, data)
+`, filepath.Join(dir, "cache"), data)
 	p := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(p, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -146,5 +147,92 @@ func TestHealthcheck(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := run([]string{"healthcheck", "-bogus"}, &out, &errb); code != 2 {
 		t.Fatalf("bad flag code = %d", code)
+	}
+}
+
+func TestServeSigningKeyMissing(t *testing.T) {
+	cfgPath := writeConfig(t)
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = append(b, []byte("signing:\n  key_file: "+filepath.Join(t.TempDir(), "absent.key")+"\n")...)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil { //nolint:gosec // G703: cfgPath is a test temp file
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := runServe(context.Background(), []string{"-config", cfgPath}, &out, &errb); code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	if !strings.Contains(errb.String(), "signing.key_file") {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+}
+
+func TestServeSignsSums(t *testing.T) {
+	cfgPath := writeConfig(t)
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := filepath.Abs("../../internal/minisign/testdata/test.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = append(b, []byte("signing:\n  key_file: "+key+"\n")...)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil { //nolint:gosec // G703: cfgPath is a test temp file
+		t.Fatal(err)
+	}
+	addrCh := make(chan net.Addr, 1)
+	listenOverride = "127.0.0.1:0"
+	listenHook = func(a net.Addr) { addrCh <- a }
+	t.Cleanup(func() { listenOverride = ""; listenHook = nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errb bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- runServe(ctx, []string{"-config", cfgPath}, &out, &errb) }()
+	var addr net.Addr
+	select {
+	case addr = <-addrCh:
+	case code := <-done:
+		t.Fatalf("serve exited early: %d stderr=%q", code, errb.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("no listen address")
+	}
+	// The data directory is empty, so SUMS is complete at once.
+	var status int
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://" + addr.String() + "/-/sums/docs/main/SHA256SUMS.minisig")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		status = resp.StatusCode
+		if status == 200 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if status != 200 {
+		t.Fatalf("minisig status = %d", status)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+	if !strings.Contains(errb.String(), `"msg":"derived signing.public_key"`) || !strings.Contains(errb.String(), "RWSzWhx3AulNaACz") {
+		t.Fatalf("derived public key not logged: %q", errb.String())
+	}
+	keyBytes, err := os.ReadFile(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretLine := strings.Split(string(keyBytes), "\n")[1]
+	if strings.Contains(errb.String(), secretLine) || strings.Contains(out.String(), secretLine) {
+		t.Fatal("log contains secret material")
 	}
 }

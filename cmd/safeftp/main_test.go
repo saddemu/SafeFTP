@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -38,13 +39,14 @@ func TestRunNoArgs(t *testing.T) {
 	}
 }
 
-func TestRunNotImplemented(t *testing.T) {
+func TestRunVerifyDispatch(t *testing.T) {
 	var out, errb bytes.Buffer
-	if code := run([]string{"verify"}, &out, &errb); code != 1 {
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	if code := run([]string{"verify", "-config", missing}, &out, &errb); code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
-	if !strings.Contains(errb.String(), "not implemented") {
-		t.Fatalf("stderr = %q", errb.String())
+	if !strings.HasPrefix(errb.String(), "safeftp: ") || out.Len() != 0 {
+		t.Fatalf("out=%q stderr=%q", out.String(), errb.String())
 	}
 }
 

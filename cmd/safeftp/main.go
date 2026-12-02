@@ -39,8 +39,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "healthcheck":
 		return runHealthcheck(args[1:], stdout, stderr)
 	case "verify":
-		_, _ = fmt.Fprintf(stderr, "safeftp %s: not implemented\n", args[0])
-		return 1
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runVerify(ctx, args[1:], stdout, stderr)
 	default:
 		_, _ = io.WriteString(stderr, usage)
 		return 2
