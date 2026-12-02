@@ -217,6 +217,9 @@ func (r *Resolver) Root(sectionName, sourceName string) (*os.Root, bool) {
 	return root, ok
 }
 
+// FollowSymlinks reports whether symlinks inside a source root are served.
+func (r *Resolver) FollowSymlinks() bool { return r.follow }
+
 // Hidden reports whether a name below a source root is hidden: it starts
 // with "." or matches one of the hidden patterns.
 //

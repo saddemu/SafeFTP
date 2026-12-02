@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -88,11 +90,11 @@ func TestScanEligibility(t *testing.T) {
 	src := eligibilityFixture(t)
 	base := []string{"a.txt", "sub/b.txt", "sub/deep/c.txt"}
 
-	got := rels(t, New(newResolver(t, false, src), time.Minute, quiet()))
+	got := rels(t, New(newResolver(t, false, src), time.Minute, quiet(), Options{}))
 	if !slices.Equal(got, base) {
 		t.Fatalf("follow=false: %v, want %v", got, base)
 	}
-	got = rels(t, New(newResolver(t, true, src), time.Minute, quiet()))
+	got = rels(t, New(newResolver(t, true, src), time.Minute, quiet(), Options{}))
 	want := append(slices.Clone(base), "link-in")
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
@@ -103,7 +105,7 @@ func TestScanEligibility(t *testing.T) {
 func TestScanDocFields(t *testing.T) {
 	src := t.TempDir()
 	write(t, filepath.Join(src, "d", "f.bin"), "12345")
-	s := New(newResolver(t, false, src), time.Minute, quiet())
+	s := New(newResolver(t, false, src), time.Minute, quiet(), Options{})
 	docs, err := s.collect(context.Background())
 	if err != nil || len(docs) != 1 {
 		t.Fatalf("docs=%v err=%v", docs, err)
@@ -128,7 +130,7 @@ func poll(t *testing.T, what string, cond func() bool) {
 func TestScannerReady(t *testing.T) {
 	src := t.TempDir()
 	write(t, filepath.Join(src, "a.txt"), "a")
-	s := New(newResolver(t, false, src), time.Hour, quiet())
+	s := New(newResolver(t, false, src), time.Hour, quiet(), Options{})
 	if ix, ok := s.Current(); ok || ix != nil {
 		t.Fatal("ready before Run")
 	}
@@ -146,7 +148,7 @@ func TestScannerReady(t *testing.T) {
 func TestScannerRescan(t *testing.T) {
 	src := t.TempDir()
 	write(t, filepath.Join(src, "a.txt"), "a")
-	s := New(newResolver(t, false, src), 10*time.Millisecond, quiet())
+	s := New(newResolver(t, false, src), 10*time.Millisecond, quiet(), Options{})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { s.Run(ctx); close(done) }()
@@ -173,7 +175,7 @@ func TestScanCap(t *testing.T) {
 		write(t, filepath.Join(src, fmt.Sprintf("f%d.txt", i)), "x")
 	}
 	var buf bytes.Buffer
-	s := New(newResolver(t, false, src), time.Minute, slog.New(slog.NewTextHandler(&buf, nil)))
+	s := New(newResolver(t, false, src), time.Minute, slog.New(slog.NewTextHandler(&buf, nil)), Options{})
 	s.maxFiles = 5
 	ix, err := s.ScanOnce(context.Background())
 	if err != nil || ix.Len() != 5 {
@@ -190,7 +192,7 @@ func TestScanCapAcrossSources(t *testing.T) {
 		write(t, filepath.Join(a, fmt.Sprintf("a%d", i)), "x")
 		write(t, filepath.Join(b, fmt.Sprintf("b%d", i)), "x")
 	}
-	s := New(newResolver(t, false, a, b), time.Minute, quiet())
+	s := New(newResolver(t, false, a, b), time.Minute, quiet(), Options{})
 	s.maxFiles = 4
 	if ix, err := s.ScanOnce(context.Background()); err != nil || ix.Len() != 4 {
 		t.Fatalf("ix=%v err=%v", ix, err)
@@ -207,7 +209,7 @@ func TestScanCapBreaksSources(t *testing.T) {
 		write(t, filepath.Join(b, fmt.Sprintf("b%d", i)), "x")
 	}
 	var buf bytes.Buffer
-	s := New(newResolver(t, false, a, b), time.Minute, slog.New(slog.NewTextHandler(&buf, nil)))
+	s := New(newResolver(t, false, a, b), time.Minute, slog.New(slog.NewTextHandler(&buf, nil)), Options{})
 	s.maxFiles = 2
 	walked := 0
 	s.afterEntry = func(n int) { walked = n }
@@ -233,7 +235,7 @@ func TestScanCapBreaksSources(t *testing.T) {
 func TestScanContextCancel(t *testing.T) {
 	src := t.TempDir()
 	write(t, filepath.Join(src, "a.txt"), "a")
-	s := New(newResolver(t, false, src), time.Minute, quiet())
+	s := New(newResolver(t, false, src), time.Minute, quiet(), Options{})
 	if _, err := s.ScanOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestScanContextCancelMidWalk(t *testing.T) {
 	for i := range 600 {
 		write(t, filepath.Join(src, fmt.Sprintf("f%03d", i)), "x")
 	}
-	s := New(newResolver(t, false, src), time.Minute, quiet())
+	s := New(newResolver(t, false, src), time.Minute, quiet(), Options{})
 	ctx, cancel := context.WithCancel(context.Background())
 	s.afterEntry = func(n int) {
 		if n == 10 {
@@ -272,7 +274,7 @@ func TestScanContextCancelMidWalk(t *testing.T) {
 func TestRunStopsOnCancel(t *testing.T) {
 	src := t.TempDir()
 	write(t, filepath.Join(src, "a.txt"), "a")
-	s := New(newResolver(t, false, src), 5*time.Millisecond, quiet())
+	s := New(newResolver(t, false, src), 5*time.Millisecond, quiet(), Options{})
 	base := runtime.NumGoroutine()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -281,4 +283,38 @@ func TestRunStopsOnCancel(t *testing.T) {
 	cancel()
 	<-done
 	poll(t, "goroutines to return to baseline", func() bool { return runtime.NumGoroutine() <= base })
+}
+
+func TestFilesMatchesScan(t *testing.T) {
+	src := t.TempDir()
+	for _, n := range []string{"a.txt", ".hidden", "sub/b.txt"} {
+		p := filepath.Join(src, n)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := resolve.New([]config.Section{{Name: "s", Sources: []config.Source{{Name: "x", Path: src}}}}, resolve.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Close() }()
+	docs, complete, err := Files(context.Background(), res)
+	if err != nil || !complete {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range docs {
+		got = append(got, d.Rel)
+	}
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, []string{"a.txt", "sub/b.txt"}) {
+		t.Fatalf("Files = %v", got)
+	}
+	ix, err := New(res, time.Hour, nil, Options{}).ScanOnce(context.Background())
+	if err != nil || ix.Len() != len(docs) {
+		t.Fatalf("scan len = %v err=%v, want %d", ix, err, len(docs))
+	}
 }

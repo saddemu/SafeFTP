@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"syscall"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,9 +62,7 @@ func newFixture(t *testing.T, follow bool) fixture {
 			t.Fatal(err)
 		}
 	}
-	if err := syscall.Mkfifo(filepath.Join(src, "fifo"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkfifo(t, filepath.Join(src, "fifo"))
 	res, err := resolve.New([]config.Section{
 		{Name: "iso", Sources: []config.Source{{Name: "linux", Path: src}, {Name: "other", Path: filepath.Join(dir, "root", "other")}}},
 		{Name: "docs"},
@@ -98,7 +96,7 @@ func eq(a, b []string) bool { return slices.Equal(a, b) }
 func TestListDirectory(t *testing.T) {
 	for _, follow := range []bool{false, true} {
 		f := newFixture(t, follow)
-		p, err := List(context.Background(), f.res, f.target(t, "/iso/linux/"), 1, 100, "v1")
+		p, err := List(context.Background(), f.res, f.target(t, "/iso/linux/"), 1, 100, "v1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +150,7 @@ func TestListSubdirectory(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.src, "alpha", "in.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p, err := List(context.Background(), f.res, f.target(t, "/iso/linux/alpha/"), 1, 10, "v")
+	p, err := List(context.Background(), f.res, f.target(t, "/iso/linux/alpha/"), 1, 10, "v", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +162,7 @@ func TestListSubdirectory(t *testing.T) {
 func TestListPagination(t *testing.T) {
 	f := newFixture(t, false)
 	tg := f.target(t, "/iso/linux/")
-	p4, err := List(context.Background(), f.res, tg, 4, 2, "v")
+	p4, err := List(context.Background(), f.res, tg, 4, 2, "v", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,11 +173,11 @@ func TestListPagination(t *testing.T) {
 		t.Fatalf("page 4 entries %q", got)
 	}
 	for _, pg := range []int{5, 0, -1} {
-		if _, err := List(context.Background(), f.res, tg, pg, 2, "v"); !errors.Is(err, ErrNotFound) {
+		if _, err := List(context.Background(), f.res, tg, pg, 2, "v", nil); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("page %d err = %v", pg, err)
 		}
 	}
-	if _, err := List(context.Background(), f.res, tg, 1, 0, "v"); !errors.Is(err, ErrNotFound) {
+	if _, err := List(context.Background(), f.res, tg, 1, 0, "v", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("pageSize 0 err = %v", err)
 	}
 
@@ -187,21 +185,21 @@ func TestListPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	et := f.target(t, "/iso/linux/empty/")
-	p, err := List(context.Background(), f.res, et, 1, 2, "v")
+	p, err := List(context.Background(), f.res, et, 1, 2, "v", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.Total != 0 || p.Pages != 1 || len(p.Entries) != 0 {
 		t.Fatalf("empty = %+v", p)
 	}
-	if _, err := List(context.Background(), f.res, et, 2, 2, "v"); !errors.Is(err, ErrNotFound) {
+	if _, err := List(context.Background(), f.res, et, 2, 2, "v", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("empty page 2 err = %v", err)
 	}
 }
 
 func TestListRootAndSection(t *testing.T) {
 	f := newFixture(t, false)
-	p, err := List(context.Background(), f.res, f.target(t, "/"), 1, 10, "v")
+	p, err := List(context.Background(), f.res, f.target(t, "/"), 1, 10, "v", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,18 +211,18 @@ func TestListRootAndSection(t *testing.T) {
 			t.Fatalf("entry %+v", e)
 		}
 	}
-	p, err = List(context.Background(), f.res, f.target(t, "/iso/"), 1, 10, "v")
+	p, err = List(context.Background(), f.res, f.target(t, "/iso/"), 1, 10, "v", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := names(p.Entries); !eq(got, []string{"linux", "other"}) {
 		t.Fatalf("section = %q", got)
 	}
-	p, err = List(context.Background(), f.res, f.target(t, "/docs/"), 1, 10, "v")
+	p, err = List(context.Background(), f.res, f.target(t, "/docs/"), 1, 10, "v", nil)
 	if err != nil || p.Total != 0 || p.Pages != 1 {
 		t.Fatalf("empty section = %+v, %v", p, err)
 	}
-	if _, err := List(context.Background(), f.res, f.target(t, "/"), 2, 10, "v"); !errors.Is(err, ErrNotFound) {
+	if _, err := List(context.Background(), f.res, f.target(t, "/"), 2, 10, "v", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("root page 2 err = %v", err)
 	}
 }
@@ -233,21 +231,21 @@ func TestListETag(t *testing.T) {
 	f := newFixture(t, false)
 	tg := f.target(t, "/iso/linux/")
 	re := regexp.MustCompile(`^W/"[A-Za-z0-9_-]{22}"$`)
-	a, err := List(context.Background(), f.res, tg, 1, 3, "v1")
+	a, err := List(context.Background(), f.res, tg, 1, 3, "v1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !re.MatchString(a.ETag) {
 		t.Fatalf("etag %q", a.ETag)
 	}
-	b, _ := List(context.Background(), f.res, tg, 1, 3, "v1")
+	b, _ := List(context.Background(), f.res, tg, 1, 3, "v1", nil)
 	if a.ETag != b.ETag {
 		t.Fatal("etag not stable")
 	}
-	if c, _ := List(context.Background(), f.res, tg, 2, 3, "v1"); c.ETag == a.ETag {
+	if c, _ := List(context.Background(), f.res, tg, 2, 3, "v1", nil); c.ETag == a.ETag {
 		t.Fatal("page change did not change etag")
 	}
-	if c, _ := List(context.Background(), f.res, tg, 1, 3, "v2"); c.ETag == a.ETag {
+	if c, _ := List(context.Background(), f.res, tg, 1, 3, "v2", nil); c.ETag == a.ETag {
 		t.Fatal("version change did not change etag")
 	}
 	// Entries on page 1 are the three dirs; touch one.
@@ -255,7 +253,7 @@ func TestListETag(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(f.src, "alpha"), mt, mt); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := List(context.Background(), f.res, tg, 1, 3, "v1"); c.ETag == a.ETag {
+	if c, _ := List(context.Background(), f.res, tg, 1, 3, "v1", nil); c.ETag == a.ETag {
 		t.Fatal("mtime change did not change etag")
 	}
 }
@@ -275,7 +273,7 @@ func TestListETagNoFieldCollision(t *testing.T) {
 
 func TestListFileTarget(t *testing.T) {
 	f := newFixture(t, false)
-	if _, err := List(context.Background(), f.res, f.target(t, "/iso/linux/b.txt"), 1, 10, "v"); !errors.Is(err, ErrNotFound) {
+	if _, err := List(context.Background(), f.res, f.target(t, "/iso/linux/b.txt"), 1, 10, "v", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -283,7 +281,7 @@ func TestListFileTarget(t *testing.T) {
 func TestListErrorsHaveNoPath(t *testing.T) {
 	f := newFixture(t, false)
 	tg := f.target(t, "/iso/linux/")
-	_, err := List(context.Background(), f.res, tg, 99, 2, "v")
+	_, err := List(context.Background(), f.res, tg, 99, 2, "v", nil)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
@@ -291,7 +289,7 @@ func TestListErrorsHaveNoPath(t *testing.T) {
 		t.Fatalf("error leaks: %q", s)
 	}
 	_ = f.res.Close()
-	if _, err := List(context.Background(), f.res, tg, 1, 2, "v"); !errors.Is(err, ErrNotFound) {
+	if _, err := List(context.Background(), f.res, tg, 1, 2, "v", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("closed err = %v", err)
 	}
 }
@@ -300,17 +298,17 @@ func TestVirtualETagZeroTime(t *testing.T) {
 	f := newFixture(t, false)
 	ctx := context.Background()
 	for _, p := range []string{"/", "/iso/"} {
-		a, err := List(ctx, f.res, f.target(t, p), 1, 10, "s")
+		a, err := List(ctx, f.res, f.target(t, p), 1, 10, "s", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, _ := List(ctx, f.res, f.target(t, p), 1, 10, "s")
+		b, _ := List(ctx, f.res, f.target(t, p), 1, 10, "s", nil)
 		if a.ETag != b.ETag {
 			t.Errorf("%s: etag not stable", p)
 		}
 	}
-	home, _ := List(ctx, f.res, f.target(t, "/"), 1, 10, "s")
-	sect, _ := List(ctx, f.res, f.target(t, "/iso/"), 1, 10, "s")
+	home, _ := List(ctx, f.res, f.target(t, "/"), 1, 10, "s", nil)
+	sect, _ := List(ctx, f.res, f.target(t, "/iso/"), 1, 10, "s", nil)
 	if home.ETag == sect.ETag {
 		t.Error("home and section etags are equal")
 	}
@@ -337,7 +335,7 @@ func TestListContextCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := List(ctx, f.res, f.target(t, "/iso/linux/many/"), 1, 10, "s")
+	_, err := List(ctx, f.res, f.target(t, "/iso/linux/many/"), 1, 10, "s", nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -353,7 +351,7 @@ func TestListContextCancelledEmptyDir(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := List(ctx, f.res, f.target(t, "/iso/linux/void/"), 1, 10, "s")
+	_, err := List(ctx, f.res, f.target(t, "/iso/linux/void/"), 1, 10, "s", nil)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want context.Canceled and not ErrNotFound", err)
 	}
@@ -390,8 +388,61 @@ func TestListContextCheckedEvery64Entries(t *testing.T) {
 	}
 	// Err is polled before Open and at entry 0 (both pass), then at entry 64.
 	ctx := &countingCtx{Context: context.Background(), okCalls: 2}
-	_, err := List(ctx, f.res, f.target(t, "/iso/linux/bulk/"), 1, 10, "s")
+	_, err := List(ctx, f.res, f.target(t, "/iso/linux/bulk/"), 1, 10, "s", nil)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want context.Canceled and not ErrNotFound", err)
+	}
+}
+
+func TestListSkip(t *testing.T) {
+	f := newFixture(t, false)
+	tg := f.target(t, "/iso/linux/")
+	all, err := List(context.Background(), f.res, tg, 1, 100, "v", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type call struct{ section, source, rel string }
+	var calls []call
+	skip := func(section, source, rel string) bool {
+		calls = append(calls, call{section, source, rel})
+		return rel == "b.txt" || rel == "Beta" // directories are never skipped
+	}
+	p, err := List(context.Background(), f.res, tg, 1, 100, "v", skip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"alpha", "Beta", "Gamma", "A.txt", "c.txt", "e.txt", "Zed.bin"}
+	if got := names(p.Entries); !eq(got, want) || p.Total != len(want) {
+		t.Fatalf("entries = %q total %d, want %q", names(p.Entries), p.Total, want)
+	}
+	if p.ETag == all.ETag {
+		t.Fatal("ETag unchanged although an entry was dropped")
+	}
+	for _, c := range calls {
+		if c.section != "iso" || c.source != "linux" {
+			t.Fatalf("skip called with %+v", c)
+		}
+	}
+	if !slices.Contains(calls, call{"iso", "linux", "b.txt"}) {
+		t.Fatalf("skip never asked about b.txt: %v", calls)
+	}
+	// Nested directories pass the path relative to the source.
+	if err := os.WriteFile(filepath.Join(f.src, "alpha", "n.txt"), []byte("n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var nested []string
+	if _, err := List(context.Background(), f.res, f.target(t, "/iso/linux/alpha/"), 1, 10, "v", func(_, _, rel string) bool {
+		nested = append(nested, rel)
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !eq(nested, []string{"alpha/n.txt"}) {
+		t.Fatalf("nested rels = %q", nested)
+	}
+	for _, r := range nested {
+		if !strings.HasPrefix(r, "alpha/") {
+			t.Fatalf("nested rel = %q", r)
+		}
 	}
 }

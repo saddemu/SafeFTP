@@ -33,7 +33,7 @@ func TestScanUnreadableSubdir(t *testing.T) {
 
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	got := rels(t, New(newResolver(t, false, src), time.Minute, log))
+	got := rels(t, New(newResolver(t, false, src), time.Minute, log, Options{}))
 	if want := []string{"a.txt", "open/b.txt"}; !slices.Equal(got, want) {
 		t.Fatalf("indexed %v, want %v", got, want)
 	}
