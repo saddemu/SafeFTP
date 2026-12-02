@@ -39,6 +39,7 @@ writeFileSync(
 		"allow_insecure_base_url: true",
 		"timezone: Europe/Rome",
 		"language: auto",
+		`cache_dir: ${JSON.stringify(join(tree, "cache"))}`,
 		"limits:",
 		"  html_rps: 1000",
 		"  html_burst: 1000",
@@ -55,11 +56,33 @@ writeFileSync(
 	].join("\n"),
 );
 
-const child = spawn(
-	join(root, "bin", "safeftp"),
-	["serve", "-config", config],
-	{ stdio: ["ignore", "ignore", "pipe"] },
-);
+let cleaned = false;
+function cleanup() {
+	if (cleaned) return;
+	cleaned = true;
+	rmSync(tree, { recursive: true, force: true });
+}
+// Registered before the wait below so a signal during it still removes the tree.
+let child;
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+	process.on(sig, () => {
+		if (child) {
+			child.kill(sig);
+		} else {
+			cleanup();
+			process.exit(1);
+		}
+	});
+}
+
+// The hasher does not cache a file whose mtime or ctime is within 2 s of the
+// start of its hash (racy-clean guard) and retries it only on the next rescan,
+// so let the fixture age past that window before the server starts.
+await new Promise((done) => setTimeout(done, 2500));
+
+child = spawn(join(root, "bin", "safeftp"), ["serve", "-config", config], {
+	stdio: ["ignore", "ignore", "pipe"],
+});
 
 // Keep the server's log (stderr) out of the test output; show its tail only on failure.
 const maxLog = 64 * 1024;
@@ -68,15 +91,6 @@ child.stderr.on("data", (chunk) => {
 	log = (log + chunk).slice(-maxLog);
 });
 
-let cleaned = false;
-function cleanup() {
-	if (cleaned) return;
-	cleaned = true;
-	rmSync(tree, { recursive: true, force: true });
-}
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-	process.on(sig, () => child.kill(sig));
-}
 child.on("exit", (code, signal) => {
 	cleanup();
 	// A crash or failed start shows the log; a stop by signal (the normal

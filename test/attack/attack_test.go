@@ -5,8 +5,13 @@ package attack
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -825,6 +830,111 @@ var staticRows = []row{
 
 func TestAttackStatic(t *testing.T) { runTable(t, staticRows) }
 
+// --- integrity: SHA256SUMS (threat model 5.1, hostile names) -------------
+
+var sumsLineRE = regexp.MustCompile(`^(\\?)([0-9a-f]{64})  ([^\r\n]+)$`)
+
+// sumsUnescape reverses GNU escaping (only \\ and \n are produced).
+func sumsUnescape(s string) string {
+	return strings.NewReplacer(`\\`, `\`, `\n`, "\n").Replace(s)
+}
+
+// checkSums asserts that every line of the 200 body is exactly one GNU line,
+// that an escaped (leading backslash) line only appears for a name that
+// needs it, that no hidden or outside name is listed, and that each
+// listed hash matches the file in the fixture (big.iso excepted: sparse).
+func checkSums(t *testing.T, r response, _ bool, fx *fixture) {
+	t.Helper()
+	if got := r.header.Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := r.header.Get("Content-Disposition"); got != `attachment; filename="SHA256SUMS"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+	body := string(r.body)
+	if body == "" || !strings.HasSuffix(body, "\n") {
+		t.Fatalf("body %q does not end in a single LF-terminated line", truncateBytes(r.body, 200))
+	}
+	if strings.Contains(body, "\r") {
+		t.Errorf("raw CR in body %q", body)
+	}
+	listed := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(body, "\n"), "\n") {
+		m := sumsLineRE.FindStringSubmatch(line)
+		if m == nil {
+			t.Errorf("malformed line %q", line)
+			continue
+		}
+		name := m[3]
+		if m[1] == "\\" {
+			name = sumsUnescape(name)
+		} else if strings.Contains(name, `\`) {
+			t.Errorf("unescaped backslash in %q", line)
+		}
+		listed[name] = true
+		if name == "big.iso" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(fx.root, name))
+		if err != nil {
+			t.Errorf("listed %q is not a file of the fixture: %v", name, err)
+			continue
+		}
+		if want := sha256.Sum256(data); m[2] != hex.EncodeToString(want[:]) {
+			t.Errorf("hash of %q = %s, want %x", name, m[2], want)
+		}
+	}
+	for _, must := range []string{"a.iso", "empty.iso", "evil.html", "evil.svg", "big.iso"} {
+		if !listed[must] {
+			t.Errorf("%s missing from SHA256SUMS", must)
+		}
+	}
+	for _, n := range []string{".env", "x.part", "Thumbs.db", "pipe", "sock", "link-out", "pipe-link", nameCRLF, nameTab, nameBack, nameBadUTF} {
+		if listed[n] {
+			t.Errorf("%q must not be listed", n)
+		}
+	}
+}
+
+func sumsRows(fx *fixture) []row {
+	return []row{
+		{
+			name: "sums root with hostile names", req: get("/-/sums/iso/linux/SHA256SUMS"), want: want(200), hashed: true,
+			check: func(t *testing.T, r response, follow bool) { checkSums(t, r, follow, fx) },
+		},
+		{
+			name: "sums head", req: head("/-/sums/iso/linux/SHA256SUMS"), want: want(200), hashed: true,
+			check: func(t *testing.T, r response, _ bool) {
+				t.Helper()
+				if len(r.body) != 0 || r.header.Get("Etag") == "" {
+					t.Errorf("HEAD body %d bytes, etag %q", len(r.body), r.header.Get("Etag"))
+				}
+			},
+		},
+		{name: "sums sub dir", req: get("/-/sums/iso/linux/sub/SHA256SUMS"), want: want(200), hashed: true, check: bodyHas([]string{"  b.iso\n"}, sentinelOutside)},
+		{name: "sums outside section", req: get("/-/sums/outside/SHA256SUMS"), want: want(notFound)},
+		{name: "sums dotdot to outside", req: get("/-/sums/iso/linux/../outside/SHA256SUMS"), want: want(notFound)},
+		{name: "sums encoded dotdot", req: get("/-/sums/iso/linux/%2e%2e/outside/SHA256SUMS"), want: want(notFound)},
+		{name: "sums file link out", req: get("/-/sums/iso/linux/link-out/SHA256SUMS"), want: want(notFound)},
+		{name: "sums dir link out", req: get("/-/sums/iso/linux/abs-out/SHA256SUMS"), want: want(notFound)},
+		{name: "sums parent link", req: get("/-/sums/iso/linux/link-up/SHA256SUMS"), want: want(notFound)},
+		{name: "sums parent link deep", req: get("/-/sums/iso/linux/link-up/outside/SHA256SUMS"), want: want(notFound)},
+		{name: "sums inside dir link", req: get("/-/sums/iso/linux/link-sub/SHA256SUMS"), want: want(notFound)},
+		{name: "sums fifo", req: get("/-/sums/iso/linux/pipe/SHA256SUMS"), want: want(notFound), needs: "pipe", fast: true},
+		{name: "sums fifo link", req: get("/-/sums/iso/linux/pipe-link/SHA256SUMS"), want: want(notFound), needs: "pipe-link", fast: true},
+		{name: "sums on a file", req: get("/-/sums/iso/linux/a.iso/SHA256SUMS"), want: want(notFound)},
+		{name: "sums hidden dir", req: get("/-/sums/iso/linux/.git/SHA256SUMS"), want: want(notFound)},
+		{name: "sums virtual levels", req: get("/-/sums/iso/SHA256SUMS"), want: want(notFound)},
+		{name: "sums bare", req: get("/-/sums/SHA256SUMS"), want: want(notFound)},
+		{name: "sums trailing slash", req: get("/-/sums/iso/linux/SHA256SUMS/"), want: want(notFound)},
+		{name: "sums minisig absent", req: get("/-/sums/iso/linux/SHA256SUMS.minisig"), want: want(notFound)},
+		{name: "sums nul", req: get("/-/sums/iso/linux/SHA256SUMS%00"), want: want(notFound)},
+		{name: "sums encoded slash", req: get("/-/sums/iso/linux%2FSHA256SUMS"), want: want(notFound)},
+	}
+}
+
+func TestAttackSums(t *testing.T) { runTableFx(t, sumsRows) }
+
 // TestAttackCorpusSize keeps the corpus at its documented size.
 func TestAttackCorpusSize(t *testing.T) {
 	counts := []struct {
@@ -842,6 +952,7 @@ func TestAttackCorpusSize(t *testing.T) {
 		{"search", len(searchRows)},
 		{"ranges", len(rangeRows)},
 		{"static", len(staticRows)},
+		{"sums", len(sumsRows(nil))},
 	}
 	total := 0
 	for _, c := range counts {

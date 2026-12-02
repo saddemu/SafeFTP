@@ -49,3 +49,16 @@ test("downloads are never compressed", async ({ request }) => {
 		expect(res.headers()["content-encoding"]).toBeUndefined();
 	}
 });
+
+test("an If-Range with the strong ETag resumes with 206", async ({
+	request,
+}) => {
+	const first = await request.head("/iso/linux/big.bin");
+	const etag = first.headers().etag ?? "";
+	expect(etag).toMatch(/^"/);
+	const res = await request.get("/iso/linux/big.bin", {
+		headers: { Range: `bytes=${OFFSET}-`, "If-Range": etag },
+	});
+	expect(res.status()).toBe(206);
+	expect(new Uint8Array(await res.body()).length).toBe(BIG - OFFSET);
+});

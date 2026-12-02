@@ -9,10 +9,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/integrity"
+	"github.com/saddemu/safeftp/internal/minisign"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/scanner"
 	"github.com/saddemu/safeftp/internal/server"
@@ -23,6 +26,11 @@ import (
 const (
 	defaultConfigPath = "/etc/safeftp/config.yaml"
 	shutdownGrace     = 30 * time.Second
+	hasherStopGrace   = 10 * time.Second
+
+	// bytesPerMB converts hash.max_mb_per_s and hash.busy_mb_per_s: 1 MB is
+	// 1,000,000 bytes (decimal, like disk and network rates), not 1 MiB.
+	bytesPerMB = 1_000_000
 )
 
 // Test-only seams; both are unset in production.
@@ -70,6 +78,20 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	for _, w := range warnings {
 		logger.Warn(w)
 	}
+	if err := config.CheckCacheDir(cfg); err != nil {
+		return fail(err)
+	}
+	signing, err := config.CheckSigning(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	var signKey *minisign.PrivateKey
+	if signing != nil {
+		signKey = signing.Private
+		if signing.Derived {
+			logger.Info("derived signing.public_key", "public_key", signing.Public.String())
+		}
+	}
 	res, err := resolve.New(cfg.Sections, resolve.Options{
 		HiddenPatterns: cfg.HiddenPatterns,
 		FollowSymlinks: cfg.FollowSymlinks,
@@ -84,10 +106,36 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		logger.Error("loading assets", "err", err)
 		return fail(errors.New("assets not built: run make web"))
 	}
-	sc := scanner.New(res, cfg.RescanInterval, logger)
+	cache, err := integrity.OpenCache(cfg.CacheDir, logger)
+	if err != nil {
+		return fail(err)
+	}
+	downloads := server.NewDownloadLimiter(cfg.Limits.DownloadsPerIP, cfg.Limits.DownloadsTotal)
+	hasher := integrity.NewHasher(res, cache, integrity.HasherOptions{
+		Workers:         cfg.Hash.Workers,
+		MaxBytesPerSec:  int64(cfg.Hash.MaxMBPerS) * bytesPerMB,
+		BusyBytesPerSec: int64(cfg.Hash.BusyMBPerS) * bytesPerMB,
+		Busy:            busyFunc(downloads),
+		CheckpointDir:   filepath.Join(cfg.CacheDir, "checkpoints"),
+	}, logger)
+	// Shutdown order: this defer runs after the scanner's (LIFO) and before
+	// the roots are closed. Stop persists the checkpoints of running hashes
+	// and saves the cache.
+	defer func() {
+		hctx, cancel := context.WithTimeout(context.Background(), hasherStopGrace)
+		defer cancel()
+		if err := hasher.Stop(hctx); err != nil {
+			logger.Warn("hasher stop", "err", err)
+		}
+		if err := cache.Save(); err != nil {
+			logger.Warn("hash cache save failed", "err", err)
+		}
+	}()
+	sc := scanner.New(res, cfg.RescanInterval, logger, scanner.Options{Hasher: hasher, Cache: cache})
 	h, err := server.New(server.Options{
 		Config: cfg, Resolver: res, Logger: logger, Version: version, Assets: assets,
-		Search: sc.Current,
+		Search: sc.Current, Cache: cache, Hasher: hasher, Downloads: downloads,
+		SigningKey: signKey,
 	})
 	if err != nil {
 		return fail(err)
@@ -121,8 +169,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	)
 
 	// Shutdown order (R2): defers run LIFO, so this one stops the scanner
-	// and waits for Run to return before the deferred res.Close above
-	// closes the roots it walks.
+	// and waits for Run to return, then the hasher defer above stops and
+	// saves, and only then the deferred res.Close closes the roots.
 	scanCtx, stopScan := context.WithCancel(ctx)
 	scanDone := make(chan struct{})
 	go func() {
@@ -154,4 +202,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	logger.Info("stopped")
 	return 0
+}
+
+// busyFunc is the hasher's busy signal: true while any download is in flight.
+func busyFunc(dl *server.DownloadLimiter) func() bool {
+	return func() bool { return dl.Active() > 0 }
 }

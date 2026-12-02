@@ -79,7 +79,7 @@ them once.
 - [ ] Require a pull request: 0 approvals, dismiss stale approvals, require
       conversation resolution.
 - [ ] Required status checks (branch up to date): `go`, `secrets`,
-      `analyze (go)`, `dependency-review`, plus `web`, `e2e` and
+      `analyze (go)`, `dependency-review`, plus `web`, `e2e`, `minisign` and
       `analyze (javascript-typescript)` once they have run on `main`.
 - [ ] Require code scanning results: CodeQL, High or higher.
 

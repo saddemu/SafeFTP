@@ -48,6 +48,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live search: results as you type (150 ms debounce, aborted stale requests, listing
   restored on clear or Escape), with the HTML page as the no-JavaScript fallback.
 - `log.queries` (default `false`) opts in to logging search queries.
+- Integrity (M5): a hash cache (`<cache_dir>/hashes.json`, atomic, valid only on a full
+  `(dev, ino, size, mtime_ns)` match, corrupt files moved aside), a throttled background hasher
+  with 1 GiB checkpoints and no goroutine at idle, and ctime-gated re-verification in the scanner.
+- Racy-clean guard: a file whose mtime or ctime is within 2 s of its hash start is not
+  cached (and writes no checkpoint) and is retried on the next scan, so a file written
+  within 2 s of being hashed waits one more `rescan_interval`. Timestamps in the future
+  are cached normally, with a `WARN timestamp in the future`.
+- `SHA256SUMS` per directory at `/-/sums/...` (GNU format, strong ETag, `503` with
+  `Retry-After` while incomplete) and a footer link to it.
+- `Repr-Digest: sha-256=:<base64>:` on downloads when the hash matches the opened file.
+- minisign signatures (`SHA256SUMS.minisig`, prehashed, trusted comment with timestamp and
+  URL) from an unencrypted key at `signing.key_file`; `signing.public_key` in the footer.
+- `safeftp verify [-config] [-update]` to re-hash every file and report `MISMATCH`, `CHANGED`,
+  `MISSING`, `GONE` and `UNREADABLE`.
+- Unreadable files are hidden from listings, search and `SHA256SUMS` (threat-model R13 resolved).
+- e2e and integration proof: SUMS, Range-resumed download, `Repr-Digest` and `sha256sum -c`;
+  CI job `minisign` checks served signatures with the real minisign.
 
 ### Changed
 

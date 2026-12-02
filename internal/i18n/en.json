@@ -49,5 +49,7 @@
   "search.long": "Use at most 100 characters.",
   "search.invalid": "This search is not valid.",
   "search.building": "The search index is being built. Try again shortly.",
-  "search.truncated": "Showing the first {0} results. Refine the search."
+  "search.truncated": "Showing the first {0} results. Refine the search.",
+  "footer.pubkey": "minisign public key:",
+  "sums.progress": "Checksums are being computed. Try again shortly."
 }

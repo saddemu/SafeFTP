@@ -252,3 +252,50 @@ func TestRateLimiterConcurrent(_ *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDownloadLimiterActive(t *testing.T) {
+	l := NewDownloadLimiter(2, 4)
+	if got := l.Active(); got != 0 {
+		t.Fatalf("Active() = %d, want 0", got)
+	}
+	a := netip.MustParseAddr("192.0.2.1")
+	b := netip.MustParseAddr("192.0.2.2")
+	r1, ok1 := l.Acquire(a)
+	r2, ok2 := l.Acquire(b)
+	if !ok1 || !ok2 {
+		t.Fatal("acquire failed")
+	}
+	if got := l.Active(); got != 2 {
+		t.Fatalf("Active() = %d, want 2", got)
+	}
+	// Readers race with the writers under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if n := l.Active(); n < 0 || n > 4 {
+					t.Errorf("Active() = %d out of range", n)
+				}
+			}
+		}()
+	}
+	for range 50 {
+		r, ok := l.Acquire(a)
+		if ok {
+			r()
+		}
+	}
+	wg.Wait()
+	r1()
+	r1() // once-only: the second call must not decrement again
+	if got := l.Active(); got != 1 {
+		t.Fatalf("Active() after releasing one slot twice = %d, want 1", got)
+	}
+	r2()
+	r2()
+	if got := l.Active(); got != 0 {
+		t.Fatalf("Active() = %d, want 0", got)
+	}
+}

@@ -1,10 +1,15 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"github.com/saddemu/safeftp/internal/fsid"
 	"github.com/saddemu/safeftp/internal/resolve"
 )
 
@@ -50,6 +55,18 @@ func (s *server) download(w http.ResponseWriter, r *http.Request, t resolve.Targ
 	h.Set("Content-Disposition", ContentDisposition(t.Rel[len(t.Rel)-1]))
 	h.Set("Etag", StrongETag(fi))
 	h.Set("Cache-Control", "no-cache")
+	if s.cache != nil {
+		// Only for the exact stat tuple of the opened file (Lookup, never
+		// Get): a changed file has no digest rather than a stale one.
+		key := t.Section + "/" + t.Source + "/" + strings.Join(t.Rel, "/")
+		if sha, ok := s.cache.Lookup(key, fsid.Of(fi)); ok {
+			if raw, err := hex.DecodeString(sha); err == nil && len(raw) == sha256.Size {
+				h.Set("Repr-Digest", "sha-256=:"+base64.StdEncoding.EncodeToString(raw)+":")
+			}
+		}
+	}
+	// Download code must never depend on r.Context(): a download ends on
+	// completion or a write error, not on context cancellation.
 	// The empty name avoids extension-based Content-Type detection.
-	http.ServeContent(&contentWriter{ResponseWriter: w, s: s, r: r}, r, "", fi.ModTime(), f)
+	http.ServeContent(&contentWriter{ResponseWriter: w, s: s, r: r, size: fi.Size()}, r, "", fi.ModTime(), f)
 }

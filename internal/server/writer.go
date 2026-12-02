@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"strconv"
 )
 
 // logWriter records the status and body bytes of a response for the access
@@ -83,6 +84,7 @@ type contentWriter struct {
 	http.ResponseWriter
 	s      *server
 	r      *http.Request
+	size   int64 // file size, for the Content-Range of a 416
 	failed bool
 }
 
@@ -93,8 +95,16 @@ func (c *contentWriter) WriteHeader(code int) {
 		}
 		c.failed = true
 		cr := c.Header().Get("Content-Range") // "bytes */size" on a 416
+		if code == http.StatusRequestedRangeNotSatisfiable && cr == "" {
+			// ServeContent omits it for some rejected specs (e.g. "5-2").
+			cr = "bytes */" + strconv.FormatInt(c.size, 10)
+		}
 		c.s.writeError(c.ResponseWriter, c.r, code, "Content-Range", cr)
 		return
+	}
+	if code == http.StatusNotModified {
+		// The digest describes a body this response does not carry.
+		c.Header().Del("Repr-Digest")
 	}
 	c.ResponseWriter.WriteHeader(code)
 }

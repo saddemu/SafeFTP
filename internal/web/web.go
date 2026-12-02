@@ -9,6 +9,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"math"
@@ -54,6 +55,12 @@ type Chrome struct {
 	// Query is the current search text for the header form's input; ""
 	// everywhere except the search page. Untrusted: escaped by the template.
 	Query string
+	// SumsHref is the absolute path of the directory's SHA256SUMS, or ""
+	// where there is none (home, sections, search, errors). It links the
+	// word SHA256SUMS in the footer.
+	SumsHref string
+	// PubKey is the configured minisign public key, or "".
+	PubKey string
 }
 
 // Segment is a run of a hit's relative path, flagged when it matched.
@@ -103,6 +110,9 @@ type IndexData struct {
 type ErrorData struct {
 	Chrome
 	Status int
+	// Message, when set, is a fixed catalog sentence shown under the title
+	// (never request or filesystem data).
+	Message string
 }
 
 // ErrorTitle is the catalog title of the status.
@@ -136,11 +146,12 @@ func (r *Renderer) funcs() template.FuncMap {
 			}
 			return u, nil
 		},
-		"stripBidi":  StripBidi,
-		"humanSize":  HumanSize,
-		"isoTime":    isoTime,
-		"pathEscape": url.PathEscape,
-		"rowCtx":     func(row Row, c Chrome) rowContext { return rowContext{Row: row, L: c.L, Loc: c.Loc} },
+		"stripBidi":    StripBidi,
+		"humanSize":    HumanSize,
+		"isoTime":      isoTime,
+		"pathEscape":   url.PathEscape,
+		"footerVerify": footerVerify,
+		"rowCtx":       func(row Row, c Chrome) rowContext { return rowContext{Row: row, L: c.L, Loc: c.Loc} },
 	}
 }
 
@@ -215,3 +226,15 @@ func HumanSize(n int64) string {
 }
 
 func isoTime(t time.Time, loc *time.Location) string { return t.In(loc).Format(time.RFC3339) }
+
+// footerVerify renders the catalog text "verify integrity with SHA256SUMS".
+// The text is escaped; with a non-empty href the word SHA256SUMS becomes a
+// link to it. href is a path built from escaped segments.
+func footerVerify(l *i18n.Catalog, href string) template.HTML {
+	text := html.EscapeString(l.T("footer.verify"))
+	if href != "" {
+		link := `<a href="` + html.EscapeString(href) + `">SHA256SUMS</a>`
+		text = strings.Replace(text, "SHA256SUMS", link, 1)
+	}
+	return template.HTML(text) //nolint:gosec // G203: escaped above; the only markup is the link built here
+}

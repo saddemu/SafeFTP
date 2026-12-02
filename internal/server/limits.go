@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -100,6 +101,7 @@ type DownloadLimiter struct {
 	perIP              map[netip.Addr]int
 	total              int
 	maxPerIP, maxTotal int
+	active             atomic.Int64 // mirrors total, readable without the mutex
 }
 
 // NewDownloadLimiter returns a limiter allowing perIP concurrent slots per
@@ -112,6 +114,10 @@ func NewDownloadLimiter(perIP, total int) *DownloadLimiter {
 	}
 }
 
+// Active returns the number of download slots in use. It is O(1), takes no
+// lock and is safe to call concurrently; the hasher uses it to throttle.
+func (l *DownloadLimiter) Active() int { return int(l.active.Load()) }
+
 // Acquire reserves a slot for ip. On success the returned release func frees
 // it and is safe to call more than once.
 func (l *DownloadLimiter) Acquire(ip netip.Addr) (release func(), ok bool) {
@@ -121,6 +127,7 @@ func (l *DownloadLimiter) Acquire(ip netip.Addr) (release func(), ok bool) {
 		return nil, false
 	}
 	l.total++
+	l.active.Add(1)
 	l.perIP[ip]++
 	var once sync.Once
 	return func() {
@@ -128,6 +135,7 @@ func (l *DownloadLimiter) Acquire(ip netip.Addr) (release func(), ok bool) {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.total--
+			l.active.Add(-1)
 			if l.perIP[ip]--; l.perIP[ip] <= 0 {
 				delete(l.perIP, ip)
 			}

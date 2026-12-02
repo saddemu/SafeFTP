@@ -9,8 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/saddemu/safeftp/internal/minisign"
+
 	"github.com/saddemu/safeftp/internal/config"
 	"github.com/saddemu/safeftp/internal/i18n"
+	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/listing"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/search"
@@ -31,6 +34,21 @@ type Options struct {
 	// Search returns the current search index; ok is false until the first
 	// scan completes. A nil Search means search is never ready.
 	Search func() (*search.Index, bool)
+
+	// Cache and Hasher enable the integrity features (SHA256SUMS,
+	// Repr-Digest, hiding unreadable files). Cache enables the first two,
+	// Hasher the third; nil means the M4 behaviour.
+	Cache  *integrity.Cache
+	Hasher *integrity.Hasher
+
+	// Downloads is the download limiter; nil means one is built from the
+	// configuration. The caller passes its own to read Active (the hasher's
+	// busy signal).
+	Downloads *DownloadLimiter
+
+	// SigningKey, when set (and Cache is set), enables
+	// /-/sums/.../SHA256SUMS.minisig.
+	SigningKey *minisign.PrivateKey
 }
 
 type server struct {
@@ -46,6 +64,13 @@ type server struct {
 	clientIP  ClientIPFunc
 	html      *RateLimiter
 	dl        *DownloadLimiter
+	cache     *integrity.Cache  // nil: no SHA256SUMS, no Repr-Digest
+	hasher    *integrity.Hasher // nil: no unreadable-file filtering
+	sumsPages map[i18n.Lang]genericPage
+
+	signKey *minisign.PrivateKey // nil: no .minisig route
+	sigs    *sigCache
+	now     func() time.Time
 
 	// search is never nil: newServer substitutes a "not ready" func.
 	search func() (*search.Index, bool)
@@ -104,16 +129,38 @@ func newServer(o Options) (*server, error) {
 		render:   rd,
 		loc:      loc,
 		assets:   o.Assets,
-		list:     listing.List,
 		clientIP: NewClientIP(trusted),
 		html:     NewRateLimiter(o.Config.Limits.HTMLRPS, o.Config.Limits.HTMLBurst),
-		dl:       NewDownloadLimiter(o.Config.Limits.DownloadsPerIP, o.Config.Limits.DownloadsTotal),
+		dl:       o.Downloads,
+		cache:    o.Cache,
+		hasher:   o.Hasher,
+		now:      time.Now,
+		sigs:     newSigCache(sigCacheMax),
+	}
+	if o.Cache != nil {
+		s.signKey = o.SigningKey
+	}
+	if s.dl == nil {
+		s.dl = NewDownloadLimiter(o.Config.Limits.DownloadsPerIP, o.Config.Limits.DownloadsTotal)
+	}
+	s.list = func(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (listing.Page, error) {
+		var skip func(section, source, rel string) bool
+		if s.hasher != nil {
+			skip = func(section, source, rel string) bool { return s.hasher.Unreadable(section + "/" + source + "/" + rel) }
+		}
+		return listing.List(ctx, res, t, page, pageSize, salt, skip)
 	}
 	s.renderKey = computeRenderKey(o.Version, o.Config.SiteName, o.Resolver.Sections(),
-		o.Config.BaseURL, o.Config.Timezone, o.Assets.Digest())
+		o.Config.BaseURL, o.Config.Timezone, o.Assets.Digest(), o.Config.Signing.PublicKey, o.Cache != nil)
 	s.pages = make(map[i18n.Lang]map[int]genericPage, len(langs))
 	for _, l := range langs {
 		if s.pages[l], err = renderErrorPages(rd, s.chromeFor(l)); err != nil {
+			return nil, fmt.Errorf("server: %w", err)
+		}
+		if s.sumsPages == nil {
+			s.sumsPages = make(map[i18n.Lang]genericPage, len(langs))
+		}
+		if s.sumsPages[l], err = renderSumsPage(rd, s.chromeFor(l)); err != nil {
 			return nil, fmt.Errorf("server: %w", err)
 		}
 	}
@@ -172,8 +219,11 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.static(w, r, raw)
 		return
 	}
+	if s.sumsEnabled() && strings.HasPrefix(raw, sumsPrefix) {
+		s.sums(w, r, raw)
+		return
+	}
 	if strings.HasPrefix(raw, "/-/") {
-		// Checksum routes arrive in a later milestone.
 		s.treeNotFound(w, r, raw, nil)
 		return
 	}

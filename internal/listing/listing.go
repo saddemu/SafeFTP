@@ -42,10 +42,14 @@ var ErrNotFound = resolve.ErrNotFound
 // res.Resolve. The site root lists sections and a section lists its sources,
 // both as directories with a zero ModTime. Any other target is read from disk.
 //
+// skip, when not nil, is asked about every file (never a directory) with
+// its section, source and slash path below the source; files it reports true
+// for (unreadable ones) are dropped, so the ETag changes with them.
+//
 // salt is mixed into the ETag; the caller puts everything that changes the
 // rendering into it. ctx is checked before the directory is opened and then every 64
 // entries; its error is returned wrapped, never as ErrNotFound.
-func List(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (Page, error) {
+func List(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string, skip func(section, source, rel string) bool) (Page, error) {
 	if page < 1 || pageSize < 1 || !t.Dir {
 		return Page{}, ErrNotFound
 	}
@@ -60,7 +64,7 @@ func List(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pa
 		}
 		all = virtual(res.Sources(t.Section))
 	default:
-		if all, err = readDir(ctx, res, t); err != nil {
+		if all, err = readDir(ctx, res, t, skip); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return Page{}, err
 			}
@@ -95,7 +99,7 @@ func virtual(names []string) []Entry {
 	return out
 }
 
-func readDir(ctx context.Context, res *resolve.Resolver, t resolve.Target) ([]Entry, error) {
+func readDir(ctx context.Context, res *resolve.Resolver, t resolve.Target, skip func(section, source, rel string) bool) ([]Entry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("listing: %w", err)
 	}
@@ -130,6 +134,9 @@ func readDir(ctx context.Context, res *resolve.Resolver, t resolve.Target) ([]En
 			if err != nil || (!fi.Mode().IsRegular() && !fi.IsDir()) {
 				continue
 			}
+		}
+		if skip != nil && !fi.IsDir() && skip(t.Section, t.Source, strings.Join(append(slices.Clone(t.Rel), name), "/")) {
+			continue
 		}
 		e := Entry{Name: name, Dir: fi.IsDir(), ModTime: fi.ModTime()}
 		if !e.Dir {

@@ -103,14 +103,23 @@ millisecond-range directory walk, and directory streaming or on-disk indexes are
 
 - Exactly **one periodic timer**: the scanner (default `rescan_interval: 10m`). Each tick
   walks all roots (the first scan runs asynchronously at startup, and search answers
-  "being built" until it ends), swaps the search index, and enqueues files whose
-  `(dev, ino, size, mtime)` changed. With nothing changed a tick reads no file data, but it
-  still re-walks and re-folds every path: about 1 ms of CPU at 1,000 files, and about
-  0.8 s of CPU plus transient garbage at the 200,000-file cap.
-- The hasher runs **only when its queue is non-empty**: one worker by default, throughput
-  capped (`hash.max_mb_per_s`, default 200), and while downloads are in flight it
-  drops to `hash.busy_mb_per_s` (default 25). Clients get priority on the disk, but the
-  hasher is never starved by continuous 100 GB transfers.
+  "being built" until it ends), swaps the search index, and enqueues files for the hasher:
+  - a file the cache has no valid entry for (a `Lookup` miss: unseen, or any of
+    `(dev, ino, size, mtime_ns)` differs);
+  - a file whose **ctime** changed since the last scan (chmod/chown move ctime, not mtime,
+    so a file that became unreadable or readable again is noticed without opening every
+    file each tick). After a restart every file is re-checked once.
+  Keys that are still queued are not recorded as scanned, so they are retried. An
+  incomplete walk merges the ctimes it did see and prunes nothing; cache entries are
+  pruned only after a complete walk. A source that walks empty keeps its cache entries
+  (it is probably unmounted) and logs a warning. With nothing changed a tick reads no file
+  data and opens none, but it still re-walks and re-folds every path: about 1 ms of CPU at
+  1,000 files, and about 0.8 s of CPU plus transient garbage at the 200,000-file cap.
+- The hasher runs **only when its queue is non-empty**: `hash.workers` workers (default 1),
+  throughput capped at `hash.max_mb_per_s` (default 200; MB means 1,000,000 bytes), and
+  while downloads are in flight (`DownloadLimiter.Active() > 0`) it drops to
+  `hash.busy_mb_per_s` (default 25). Clients get priority on the disk, but the hasher is
+  never starved by continuous 100 GB transfers. There is no goroutine at idle.
 - Rate-limiter state is evicted lazily on access (no sweeper goroutine).
 - No fsnotify. A filesystem watcher on bind mounts is unreliable and keeps kernel resources busy.
 - Go runtime: container-aware `GOMAXPROCS` (Go ≥ 1.25); compose sets `GOMEMLIMIT`
@@ -202,7 +211,9 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
   ETag would change while a client is mid-download. That breaks `If-Range`, and a
   50 GB transfer restarts from zero. The content hash goes in `Repr-Digest` instead.
   Hashing the inode tuple avoids disclosing inode numbers.
-- `Repr-Digest: sha-256=:<base64>:` (RFC 9530) when the hash is known and still valid for the open file.
+- `Repr-Digest: sha-256=:<base64>:` (RFC 9530) on `200`, `206` and `HEAD`, only when the
+  cache has an entry whose full `(dev, ino, size, mtime_ns)` tuple equals the `fstat` of the
+  file that was opened for this response. Otherwise the header is omitted.
 - Range abuse: if `Range` contains more than `limits.max_ranges` (default 8) ranges,
   or overlapping/unsorted ranges, the response is `416`. This happens before
   `ServeContent`, which would otherwise accept up to its internal limits.
@@ -379,35 +390,80 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
   User input is only ever a structured attribute, never part of the message string.
   No query strings for search unless `log.queries: true`.
 
-### 3.9 Integrity (`internal/integrity`)
+### 3.9 Integrity (`internal/integrity`, `internal/minisign`)
 
-- **Cache:** `/var/cache/safeftp/hashes.json`, written via temp file + `fsync` + `rename`.
-  Entry key is `section/source/relpath`; the value is `{dev, ino, size, mtime_ns, sha256}`.
-  An entry is valid only if all four stat fields match the current file.
-  A mismatch triggers a rehash and a `WARN file changed` log with the old and new tuple.
+- **Cache:** `<cache_dir>/hashes.json` (default `/var/cache/safeftp`), written via temp file +
+  `fsync` + `rename` + `fsync` of the directory. Entry key is `section/source/relpath`; the
+  value is `{dev, ino, size, mtime_ns, sha256}`, and all fields are required. An entry is
+  valid only if all four stat fields match the current file. A mismatch triggers a rehash
+  and a `WARN file changed` log with the old and new tuple. Loading is bounded: only a
+  regular file up to a size limit is read. A file that does not parse or has wrong types
+  is moved to `hashes.json.corrupt-<unix>` (with `-N` appended on a clash), a warning is
+  logged, and the server starts with an empty cache.
 - **Hasher:**
-  - streams through `crypto/sha256` with a throughput cap;
+  - streams through `crypto/sha256`; workers, max and busy rates as in 3.1;
+  - opens files safely: `Lstat` of every path component, `O_NONBLOCK`, `fstat` must say
+    regular file, and `os.SameFile` against the checked inode;
+  - compares the stat tuple before and after reading; if the file changed while it was
+    hashed, the result is discarded and the file is re-queued once;
   - for large files it checkpoints the marshalled SHA-256 state
-    (`encoding.BinaryMarshaler`) every 1 GB, so a restart resumes a 50 GB hash instead of
-    restarting it.
-- **Sums:** `SHA256SUMS` contains files directly inside the directory, GNU format
-  `<hex>  <name>\n`. If any eligible file in that directory is not hashed yet, the
-  response is `503` with `Retry-After` and the HTML shows "checksums in progress",
-  never a partial list. (**Builder's call** made here: a partial list would let
-  `sha256sum -c` "pass" while skipping files.)
+    (`encoding.BinaryMarshaler`) every 1 GiB under `<cache_dir>/checkpoints/`, so a
+    restart resumes a 50 GB hash instead of restarting it. A checkpoint for a different
+    tuple, or a damaged one, is ignored;
+  - racy-clean guard: a write that lands in the same timestamp tick as the last stat
+    leaves the 4-tuple unchanged, so a torn read could be cached for good. A file whose
+    mtime or ctime is within 2 s of the start of its hash (and not later than 2 s after
+    its end) is therefore not cached, writes no checkpoint, and is not requeued; the next
+    scan sees a cache miss and retries it. Operator-visible effect: a file written within
+    2 s of being hashed waits one more `rescan_interval`. A timestamp further in the
+    future (clock skew, `tar`/`rsync` from a fast clock, NFS) can never age out, so that
+    file is cached normally and a `WARN timestamp in the future` is logged;
+  - a file that cannot be opened for reading (`EACCES`) has its cache entry deleted and is
+    hidden from the listing, search and SUMS until it becomes readable (the state is in
+    memory only; after a restart the file is listed until the hasher's next attempt,
+    and each rescan makes at most one attempt per unreadable file).
+- **Sums:** `/-/sums/<section>/<source>/<rel>/SHA256SUMS` lists the files directly inside
+  the directory, in GNU format `<hex>  <name>\n`. Names that need it are escaped GNU-style
+  (a leading `\` on the line, `\\`, `\n` and `\r` inside the name); this is unreachable for
+  names that pass `SafeName`, and is kept as defence in depth. If any eligible file in
+  the directory is not hashed yet, the response is `503` with `Retry-After: 30` and a
+  localized "checksums in progress" page, never a partial list. A directory with any
+  eligible file that never gets hashed (beyond the 200,000-file cap, persistent `EIO`, a
+  file that is constantly being written) stays `503` indefinitely despite
+  `Retry-After: 30`. (**Builder's call**: a partial list would let `sha256sum -c` "pass"
+  while skipping files.) Successful responses
+  carry a strong ETag and `Content-Disposition: attachment`. There is no SUMS for a
+  section or a virtual level, nor for a directory reached through a symlink (follow mode),
+  because the scanner never hashes through links. Inside a source, the page footer links to
+  the directory's SUMS.
 - **minisign:** an unencrypted secret key (`minisign -G -W`) mounted as a Docker secret
-  (`/run/secrets/minisign.key`), path in `signing.key_file`. Signatures use the
-  prehashed `ED` format (BLAKE2b-512 → Ed25519) with a trusted comment containing
-  the directory URL and timestamp. They are generated on request (cheap) and cached
-  in memory per sums-content hash. The public key (`signing.public_key`, config) is shown in the
-  page footer and in the README.
-  CI verifies output with the real `minisign -V` binary.
-- `safeftp verify [--config …]`:
-  - re-hashes every eligible file;
-  - compares against the cache;
-  - prints differences;
-  - exits `1` on any mismatch.
-  Read-only by default; `--update` rewrites the cache.
+  (`/run/secrets/minisign.key`), path in `signing.key_file`, checked at startup by
+  `config.CheckSigning` (missing, unreadable, encrypted or malformed: clear error;
+  `signing.public_key`, if set, must match). Signatures use the prehashed `ED` format
+  (BLAKE2b-512 → Ed25519). The trusted comment is
+  `timestamp:<unix>\tfile:SHA256SUMS\turl:<base_url>/-/sums/.../SHA256SUMS`; the limits
+  are 1003 bytes for the untrusted and 8173 for the trusted comment, and a URL too long
+  to sign gives the generic 404. `SHA256SUMS.minisig` is generated on request and cached in
+  memory per (body hash, URL), 1024 entries. Without a key there is no `.minisig` route
+  (404). The public key (`signing.public_key`) is shown in the page footer only when it is
+  set; when unset, the derived key is only logged at startup.
+  CI (job `minisign`) verifies output with the real `minisign -V` (≥ 0.10) and GNU
+  `sha256sum`; the job fails if either tool is missing, so it cannot be skipped.
+- `safeftp verify [-config …] [-update]`:
+  - walks with the scanner's own eligibility function (`scanner.Files`), so it sees
+    exactly what the server would hash;
+  - re-hashes every eligible file and compares against the cache;
+  - prints one line per difference: `MISMATCH` (same tuple, different hash), `CHANGED`
+    (tuple differs), `MISSING` (not cached), `GONE` (cached, file absent) and
+    `UNREADABLE`, then a summary line;
+  - exit code: without `-update`, `1` on any `MISMATCH` (or a config/cache error), else `0`;
+    with `-update`, `0` even with mismatches (one stderr warning per overwritten baseline);
+    `UNREADABLE` (including EIO on a failing disk) never changes the exit code;
+  - on an incomplete walk, `GONE` is marked "walk incomplete, not pruned" and `-update`
+    deletes nothing; a source that walked empty is never pruned;
+  - read-only by default (the cache is opened without creating anything); `-update`
+    rewrites the cache and warns when it overwrites a `MISMATCH` baseline. Both use the
+    same cache file, so run `-update` with the server stopped.
 
 ### 3.10 Configuration (`internal/config`)
 
@@ -424,7 +480,9 @@ Validation is fail-fast with one clear line per error:
   bare `?` or `#`), non-ASCII or percent-encoded hosts (use the punycode `xn--` form), IPv6
   zones, ports outside 1-65535;
 - CIDRs parse;
-- the cache dir is writable.
+- the cache dir is writable (`hash.workers` and the rates must be positive);
+- if `signing.key_file` is set, it is read and parsed at startup (`config.CheckSigning`),
+  and `signing.public_key` must match it.
 
 **Writability probe:** `syscall.Access(path, W_OK)` on each root (no `x/sys` needed).
 If any root is writable, it logs `WARN`; with `strict: true` it exits.
@@ -434,7 +492,8 @@ If any root is writable, it logs `WARN`; with `strict: true` it exits.
 `safeftp serve | verify | healthcheck | version`, stdlib `flag`. Default listen address
 `:5803`, the same port published on the host loopback and used as the nginx upstream.
 `serve -config <path>` (default `/etc/safeftp/config.yaml`) loads the config and serves until
-SIGINT/SIGTERM, then shuts down gracefully. `healthcheck [-url <url>]` (default
+SIGINT/SIGTERM, then shuts down gracefully (the hasher stops before the roots close).
+`verify [-config <path>] [-update]` is described in 3.9; it exits 1 on a mismatch only without `-update`, or on a config/cache error. `healthcheck [-url <url>]` (default
 `http://127.0.0.1:5803/-/healthz`) sends one `GET` with a 2 s timeout and exits 0 or 1.
 
 ## 4. Dependencies
@@ -559,7 +618,7 @@ Every workflow:
 
 | Workflow | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | push, pull_request | **go**: gofumpt check, golangci-lint, `go test -race -coverprofile`, coverage gate (resolve and search ≥ 90%), fuzz 30 s per target, govulncheck. **web**: `npm ci --ignore-scripts`, biome ci, `tsc --noEmit`, build. **e2e**: Playwright chromium and webkit, axe, html-validate, Lighthouse CI (a11y and best-practices ≥ 95). **container**: hadolint, `docker build` (no push), Trivy image and fs (fails on HIGH/CRITICAL), compose smoke test, `nginx -t` on `examples/nginx.conf.example` in a pinned `nginx` container (self-signed test cert). **secrets**: gitleaks over full history (pinned binary, checksum-verified). **minisign**: sign fixture, verify with the real `minisign -V`. |
+| `ci.yml` | push, pull_request | **go**: gofumpt check, golangci-lint, `go test -race -coverprofile`, coverage gate (resolve and search ≥ 90%), fuzz 30 s per target, govulncheck. **web**: `npm ci --ignore-scripts`, biome ci, `tsc --noEmit`, build. **e2e**: Playwright chromium and webkit, axe, html-validate, Lighthouse CI (a11y and best-practices ≥ 95). **container**: hadolint, `docker build` (no push), Trivy image and fs (fails on HIGH/CRITICAL), compose smoke test, `nginx -t` on `examples/nginx.conf.example` in a pinned `nginx` container (self-signed test cert). **secrets**: gitleaks over full history (pinned binary, checksum-verified). **minisign**: installs minisign ≥ 0.10 and GNU `sha256sum` (the job fails if either is missing), runs the interop, golden and sums tests, and checks served `.minisig` files with the real `minisign -V` (`scripts/minisign-interop.sh`). |
 | `codeql.yml` | push, PR, weekly | CodeQL `go` and `javascript-typescript` |
 | `scorecard.yml` | push to main, weekly | OpenSSF Scorecard, SARIF to code scanning, publish results |
 | `dependency-review.yml` | pull_request | fail on vulnerable or disallowed-license dependencies |
@@ -595,6 +654,10 @@ Repository settings the owner enables on GitHub (documented in CONTRIBUTING; I c
   placed outside the root. Header cases (spoofed `Host`/`X-Forwarded-*`/`CF-Connecting-IP`
   from untrusted and trusted peers,
   oversized headers, many ranges) assert headers too.
+- **Integrity proof:** `test/e2e/integrity.spec.ts` (SUMS line equals the fixture's SHA-256, a
+  Range-resumed `big.bin` hashes to it, `Repr-Digest` on HEAD, footer link, axe and
+  html-validate) and `test/attack/resume_test.go` (interrupted download, `Range` resume, then
+  the real `sha256sum -c`; skipped when `sha256sum` is absent).
 - **e2e:** navigation, download plus Range resume, copy link (with permission granted and
   denied), search with and without JS, keyboard-only, reduced motion, axe with zero violations.
 - **Bench:** Go benchmarks for resolve and search; `test/load` with `oha` against a
