@@ -1,0 +1,19 @@
+{{define "title"}}{{.L.T "search.title"}}{{if .Query}}: {{stripBidi .Query}}{{end}} — {{.SiteName}}{{end}}
+{{define "content"}}<div class="heading">
+<h1 id="title">{{.L.T "search.title"}}</h1>
+<p class="count" role="status">{{if .Message}}{{.Message}}{{else}}{{.L.N "search.results" .Total}}{{end}}</p>
+</div>
+{{range $i, $g := .Groups}}<h2 id="sec-{{$i}}">{{$g.Section}}</h2>
+<section class="table-wrap" tabindex="0" aria-labelledby="sec-{{$i}}">
+<table class="listing">
+{{template "table-head" $.Chrome}}
+<tbody>
+{{range $g.Hits}}<tr class="row file">
+<td><a class="name" href="{{.Href}}" title="{{.Prefix}}{{range .Segments}}{{.Text}}{{end}}"><bdi><span class="dir">{{.Prefix}}</span>{{range .Segments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></a></td>
+{{template "row-tail" rowCtx .Row $.Chrome}}
+</tr>
+{{end}}</tbody>
+</table>
+</section>
+{{end}}{{if .Truncated}}<p class="note">{{.L.T "search.truncated" .Limit}}</p>
+{{end}}{{end}}

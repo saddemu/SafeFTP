@@ -19,9 +19,9 @@
 {{range .Sections}}<li><a href="/{{pathEscape .}}/"{{if eq . $.Active}} aria-current="page"{{end}}>{{.}}</a></li>
 {{end}}</ul>
 </nav>
-{{end}}<form class="search" role="search" method="get" action="/-/search">
+{{end}}<form class="search" role="search" method="get" action="/-/search" data-label-error="{{.L.T "search.invalid"}}" data-label-one="{{.L.T "search.results.one"}}" data-label-other="{{.L.T "search.results.other"}}">
 <label class="vh" for="q">{{.L.T "search.label"}}</label>
-<input id="q" name="q" type="search" minlength="2" maxlength="100" placeholder="{{.L.T "search.placeholder"}}" autocomplete="off">
+<input id="q" name="q" type="search" minlength="2" maxlength="100" placeholder="{{.L.T "search.placeholder"}}" autocomplete="off"{{if .Query}} value="{{.Query}}"{{end}}>
 <button type="submit" class="vh-focusable">{{.L.T "search.submit"}}</button>
 </form>
 </header>

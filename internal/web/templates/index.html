@@ -5,16 +5,11 @@
 </div>
 <section class="table-wrap" tabindex="0" aria-labelledby="title">
 <table class="listing">
-<thead>
-<tr><th scope="col">{{.L.T "col.name"}}</th><th scope="col">{{.L.T "col.size"}}</th><th scope="col">{{.L.T "col.modified"}} ({{.TZ}})</th><th scope="col">{{.L.T "col.actions"}}</th></tr>
-</thead>
+{{template "table-head" .Chrome}}
 <tbody>
 {{range .Rows}}<tr class="row {{if .Dir}}dir{{else}}file{{end}}">
 <td><a class="name" href="{{.Href}}" title="{{.Name}}"><bdi>{{.Name}}</bdi>{{if .Dir}}/{{end}}</a></td>
-<td class="size">{{if .Dir}}—{{else}}{{humanSize .Size}}{{end}}</td>
-<td class="mod">{{if not .ModTime.IsZero}}<time datetime="{{isoTime .ModTime $.Loc}}">{{$.L.Date .ModTime $.Loc}}</time>{{end}}</td>
-<td class="actions">{{if not .Dir}}<a class="icon dl" href="{{.Href}}" download>{{template "icon-download"}}<span class="vh">{{$.L.T "action.download"}} <bdi>{{.Name}}</bdi></span></a>
-<a class="icon copy" href="{{.CopyURL}}" rel="nofollow" data-copy="{{.CopyURL}}" data-label-copy="{{$.L.T "action.copy"}}" data-label-copied="{{$.L.T "copied"}}" data-label-fallback="{{$.L.T "copy.fallback"}}">{{template "icon-link"}}{{template "icon-check"}}<span class="vh">{{$.L.T "action.link"}} <bdi>{{.Name}}</bdi></span></a>{{end}}</td>
+{{template "row-tail" rowCtx . $.Chrome}}
 </tr>
 {{end}}</tbody>
 </table>

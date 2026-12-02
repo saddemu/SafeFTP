@@ -40,5 +40,14 @@
   "month.9": "set",
   "month.10": "ott",
   "month.11": "nov",
-  "month.12": "dic"
+  "month.12": "dic",
+  "search.title": "Ricerca",
+  "search.results.one": "{0} risultato",
+  "search.results.other": "{0} risultati",
+  "search.none": "Nessun file corrisponde.",
+  "search.short": "Scrivi almeno 2 caratteri.",
+  "search.long": "Usa al massimo 100 caratteri.",
+  "search.invalid": "Questa ricerca non è valida.",
+  "search.building": "L'indice di ricerca è in costruzione. Riprova tra poco.",
+  "search.truncated": "Mostro i primi {0} risultati. Affina la ricerca."
 }

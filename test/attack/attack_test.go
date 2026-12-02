@@ -4,6 +4,8 @@ package attack
 
 import (
 	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -453,13 +455,28 @@ func noEncoding(want []byte) func(*testing.T, response, bool) {
 	}
 }
 
-// gzipOnly asserts a dynamic page is plain or gzip, never br (only gzip is
-// implemented for HTML).
+// gzipOnly asserts a listing was sent gzip-compressed (the only coding
+// implemented for HTML, never br), that it decompresses, and that the
+// decompressed page is the listing.
 func gzipOnly(t *testing.T, r response, _ bool) {
 	t.Helper()
-	if v := r.header.Values("Content-Encoding"); len(v) > 1 || (len(v) == 1 && v[0] != "gzip") {
-		t.Errorf("Content-Encoding %q, want none or gzip", v)
+	if v := r.header.Values("Content-Encoding"); len(v) != 1 || v[0] != "gzip" {
+		t.Fatalf("Content-Encoding %q, want exactly [gzip]", v)
 	}
+	body, err := gunzipBody(r.body)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	bodyHas([]string{`href="./a.iso"`})(t, response{body: body}, false)
+}
+
+// gunzipBody decompresses a gzip body.
+func gunzipBody(b []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(zr)
 }
 
 func manyHeaders(n int) []string {
@@ -615,6 +632,67 @@ var queryRows = []row{
 
 func TestAttackQueries(t *testing.T) { runTable(t, queryRows) }
 
+// --- search (threat model: names that must never be indexed or reflected) ---
+
+const noMatch = "No files match."
+
+var searchRows = []row{
+	{name: "search hidden dotfile", req: get("/-/search?q=.env"), want: want(200), check: bodyHas([]string{noMatch})},
+	{name: "search hidden dotfile api", req: get("/-/api/search?q=.env"), want: want(200), check: bodyHas([]string{`"total":0`, noMatch})},
+	{name: "search hidden pattern", req: get("/-/search?q=Thumbs.db"), want: want(200), check: bodyHas([]string{noMatch})},
+	{name: "search hidden suffix", req: get("/-/api/search?q=x.part"), want: want(200), check: bodyHas([]string{`"total":0`})},
+	// A normal name inside a hidden directory: the directory is never walked.
+	{name: "search file in hidden dir", req: get("/-/api/search?q=config"), want: want(200), forbid: []string{".git"}, check: bodyHas([]string{`"total":0`})},
+	{name: "search file in hidden dir page", req: get("/-/search?q=config"), want: want(200), forbid: []string{".git"}, check: bodyHas([]string{noMatch})},
+	{name: "search sentinel file outside root", req: get("/-/search?q=secret.txt"), want: want(200), check: bodyHas([]string{noMatch})},
+	{name: "search sentinel file outside root api", req: get("/-/api/search?q=secret"), want: want(200), check: bodyHas([]string{`"total":0`})},
+	{name: "search symlink out of root", req: get("/-/api/search?q=link-out"), want: want(200), check: bodyHas([]string{`"total":0`})},
+	{name: "search symlink dir out of root", req: get("/-/api/search?q=abs-out"), want: want(200), check: bodyHas([]string{`"total":0`})},
+	{name: "search fifo", req: get("/-/api/search?q=pipe"), want: want(200), needs: "pipe", check: bodyHas([]string{`"total":0`})},
+	{name: "search socket", req: get("/-/api/search?q=sock"), want: want(200), needs: "sock", check: bodyHas([]string{`"total":0`})},
+	{name: "search regular file", req: get("/-/api/search?q=a.iso"), want: want(200), check: bodyHas([]string{`"href":"/iso/linux/a.iso"`, `"ready":true`})},
+	{
+		name: "search script reflected escaped", req: get("/-/search?q=%3Cscript%3Ealert"), want: want(200),
+		check: bodyHas([]string{`value="&lt;script&gt;alert"`, `<title>Search: &lt;script&gt;alert — Attack Mirror</title>`}, "<script>alert"),
+	},
+	{
+		name: "search script hit escaped in mark", req: get("/-/search?q=%3Cscript%3Ealert"), want: want(200), needs: nameScript,
+		check: bodyHas([]string{`<mark>&lt;script&gt;alert</mark>(1)&lt;∕script&gt;.iso`}, "<script>alert"),
+	},
+	{
+		name: "search quote breakout", req: get("/-/search?q=%22%3E%3Csvg+onload%3Dalert(1)%3E"), want: want(200),
+		check: bodyHas([]string{`value="&#34;&gt;&lt;svg onload=alert(1)&gt;"`}, "<svg onload"),
+	},
+	{
+		name: "search quote breakout api", req: get("/-/api/search?q=%22%3E%3Csvg"), want: want(200),
+		check: func(t *testing.T, r response, _ bool) {
+			t.Helper()
+			if got := r.header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+				t.Errorf("Content-Type = %q", got)
+			}
+			if bytes.Contains(r.body, []byte("<svg")) {
+				t.Errorf("json carries a raw <svg: %s", r.body)
+			}
+		},
+	},
+	{
+		name: "search 8 KiB query", req: get("/-/search?q=" + strings.Repeat("a", 8192)), want: want(200),
+		check: bodyHas([]string{"Use at most 100 characters."}),
+	},
+	{
+		name: "search 8 KiB query api", req: get("/-/api/search?q=" + strings.Repeat("a", 8192)), want: want(200),
+		check: bodyHas([]string{"Use at most 100 characters.", `"total":0`}),
+	},
+	{name: "search nul", req: get("/-/api/search?q=%00ab"), want: want(200), check: bodyHas([]string{"This search is not valid."})},
+	{name: "search repeated q", req: get("/-/search?q=ab&q=cd"), want: want(200), check: bodyHas([]string{"This search is not valid."})},
+	{name: "search regex literal", req: get("/-/api/search?q=.*"), want: want(200), check: bodyHas([]string{`"total":0`})},
+	{name: "search post", req: request{method: "POST", target: "/-/api/search?q=deb"}, want: want(notAllowed)},
+	{name: "search html post", req: request{method: "POST", target: "/-/search?q=deb"}, want: want(notAllowed)},
+	{name: "search trailing slash", req: get("/-/search/?q=deb"), want: want(notFound)},
+}
+
+func TestAttackSearch(t *testing.T) { runTable(t, searchRows) }
+
 // --- ranges (threat model 5.3) -------------------------------------------
 
 // rangeList returns n sorted, non-overlapping one-byte ranges.
@@ -761,6 +839,7 @@ func TestAttackCorpusSize(t *testing.T) {
 		{"headers", len(headerRows) + len(spoofCases)},
 		{"hostile", len(hostileRows)},
 		{"queries", len(queryRows)},
+		{"search", len(searchRows)},
 		{"ranges", len(rangeRows)},
 		{"static", len(staticRows)},
 	}

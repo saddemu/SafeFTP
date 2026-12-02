@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -9,27 +8,16 @@ import (
 	"github.com/saddemu/safeftp/internal/config"
 )
 
-func hasVaryAL(h http.Header) bool {
-	for _, v := range h.Values("Vary") {
-		for p := range strings.SplitSeq(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(p), "Accept-Language") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func TestLangNegotiation(t *testing.T) {
 	auto := newFixture(t)
 	rec := auto.do("GET", "/iso/linux/", "Accept-Language", "it")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<html lang="it"`) || !strings.Contains(rec.Body.String(), "elementi") {
 		t.Fatalf("auto+it: status %d body lacks Italian markers", rec.Code)
 	}
-	if !hasVaryAL(rec.Header()) {
+	if !hasVary(rec.Header(), "Accept-Language") {
 		t.Errorf("auto listing: Vary = %q, want Accept-Language", rec.Header().Values("Vary"))
 	}
-	if rec := auto.do("GET", "/iso/linux/"); !strings.Contains(rec.Body.String(), `<html lang="en"`) || !hasVaryAL(rec.Header()) {
+	if rec := auto.do("GET", "/iso/linux/"); !strings.Contains(rec.Body.String(), `<html lang="en"`) || !hasVary(rec.Header(), "Accept-Language") {
 		t.Errorf("auto without header must be English with Vary")
 	}
 
@@ -38,10 +26,10 @@ func TestLangNegotiation(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `<html lang="en"`) || strings.Contains(rec.Body.String(), "elementi") {
 		t.Error("language en must ignore Accept-Language")
 	}
-	if hasVaryAL(rec.Header()) {
+	if hasVary(rec.Header(), "Accept-Language") {
 		t.Errorf("language en: Vary = %q, want none", rec.Header().Values("Vary"))
 	}
-	if rec := fixed.do("GET", "/nope", "Accept-Language", "it"); hasVaryAL(rec.Header()) || !strings.Contains(rec.Body.String(), "Not found") {
+	if rec := fixed.do("GET", "/nope", "Accept-Language", "it"); hasVary(rec.Header(), "Accept-Language") || !strings.Contains(rec.Body.String(), "Not found") {
 		t.Error("language en 404 must be English without Vary")
 	}
 
@@ -49,7 +37,7 @@ func TestLangNegotiation(t *testing.T) {
 	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "Non trovato") || !strings.Contains(rec.Body.String(), `<html lang="it"`) {
 		t.Errorf("auto+it 404: %d %q", rec.Code, rec.Body.String())
 	}
-	if !hasVaryAL(rec.Header()) {
+	if !hasVary(rec.Header(), "Accept-Language") {
 		t.Error("error page lacks Vary: Accept-Language")
 	}
 	// Other generic pages come in Italian too.
@@ -83,7 +71,7 @@ func TestListingETagVariesByLanguage(t *testing.T) {
 	if nm.Code != 304 {
 		t.Fatalf("en revalidation: %d, want 304", nm.Code)
 	}
-	if !hasVaryAL(nm.Header()) {
+	if !hasVary(nm.Header(), "Accept-Language") {
 		t.Errorf("304 Vary = %q, want Accept-Language", nm.Header().Values("Vary"))
 	}
 }
@@ -161,7 +149,7 @@ func TestNoVaryLanguageOnDownloadsAndStatic(t *testing.T) {
 		if rec.Code != 200 {
 			t.Fatalf("%s: status %d", name, rec.Code)
 		}
-		if hasVaryAL(rec.Header()) {
+		if hasVary(rec.Header(), "Accept-Language") {
 			t.Errorf("%s: Vary = %q, must not include Accept-Language", name, rec.Header().Values("Vary"))
 		}
 	}

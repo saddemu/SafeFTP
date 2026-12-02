@@ -222,6 +222,11 @@ func allRenders(t *testing.T) map[string]string {
 		p := d
 		p.PrevHref, p.NextHref, p.PageNum, p.Pages = "?page=1", "?page=3", 2, 3
 		m[fmt.Sprintf("paged-%s", l)] = render(t, p)
+		m[fmt.Sprintf("search-%s", l)] = renderSearch(t, searchData(l))
+		sd := searchData(l)
+		sd.Truncated = true
+		m[fmt.Sprintf("search-truncated-%s", l)] = renderSearch(t, sd)
+		m[fmt.Sprintf("search-empty-%s", l)] = renderSearch(t, SearchData{Chrome: chrome(l), Message: "msg"})
 		for _, s := range errStatuses {
 			m[fmt.Sprintf("err%d-%s", s, l)] = renderErr(t, l, s)
 		}
@@ -436,3 +441,95 @@ func TestNoPartialWriteOnTemplateError(t *testing.T) {
 type countWriter struct{ n int }
 
 func (w *countWriter) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }
+
+func searchData(l i18n.Lang) SearchData {
+	c := chrome(l)
+	c.Query = "deb"
+	return SearchData{
+		Chrome: c,
+		Total:  1,
+		Limit:  200,
+		Groups: []SearchGroup{{Section: "iso", Hits: []SearchHit{{
+			Row:      Row{Name: "debian-12.iso", Href: "/iso/linux/debian-12.iso", Size: 1536, CopyURL: "https://files.example.com/iso/linux/debian-12.iso"},
+			Prefix:   "/iso/linux/",
+			Segments: []Segment{{Text: "", Hit: false}, {Text: "deb", Hit: true}, {Text: "ian-12.iso"}},
+		}}}},
+	}
+}
+
+func renderSearch(t *testing.T, d SearchData) string {
+	t.Helper()
+	var b bytes.Buffer
+	if err := newR(t).Search(&b, d); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestSearchTemplate(t *testing.T) {
+	out := renderSearch(t, searchData(i18n.En))
+	for _, want := range []string{
+		`<title>Search: deb — Files</title>`,
+		`<input id="q" name="q" type="search" minlength="2" maxlength="100" placeholder="search…" autocomplete="off" value="deb">`,
+		`<h1 id="title">Search</h1>`,
+		`<p class="count" role="status">1 result</p>`,
+		"<h2 id=\"sec-0\">iso</h2>\n<section class=\"table-wrap\" tabindex=\"0\" aria-labelledby=\"sec-0\">",
+		`data-label-error="This search is not valid." data-label-one="{0} result" data-label-other="{0} results"`,
+		`<a class="name" href="/iso/linux/debian-12.iso" title="/iso/linux/debian-12.iso"><bdi><span class="dir">/iso/linux/</span><mark>deb</mark>ian-12.iso</bdi></a>`,
+		`<td class="size">1.5 KiB</td>`,
+		`<a class="icon dl" href="/iso/linux/debian-12.iso" download>`,
+		`<span class="vh">Direct link to <bdi>debian-12.iso</bdi></span>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "<p class=\"note\">") {
+		t.Errorf("truncation note without truncation")
+	}
+	if it := renderSearch(t, searchData(i18n.It)); !strings.Contains(it, `1 risultato</p>`) || !strings.Contains(it, "<h1 id=\"title\">Ricerca</h1>") {
+		t.Errorf("italian search page:\n%s", it)
+	}
+	d := searchData(i18n.En)
+	d.Total, d.Truncated = 250, true
+	out = renderSearch(t, d)
+	for _, want := range []string{`250 results</p>`, `<p class="note">Showing the first 200 results. Refine the search.</p>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("truncated page lacks %q", want)
+		}
+	}
+	d = SearchData{Chrome: chrome(i18n.En), Message: "No files match."}
+	out = renderSearch(t, d)
+	if !strings.Contains(out, `<p class="count" role="status">No files match.</p>`) || strings.Contains(out, "<section class=\"table-wrap\"") {
+		t.Errorf("message page:\n%s", out)
+	}
+	if strings.Contains(out, ` value="`) {
+		t.Errorf("empty query must not set a value")
+	}
+	checkSearchHostile(t)
+}
+
+func checkSearchHostile(t *testing.T) {
+	t.Helper()
+	for _, s := range []string{`a"><script>x</script>`, "<mark>", "\u202eevil", "&amp;"} {
+		d := searchData(i18n.En)
+		d.Query = s
+		d.Groups[0].Hits[0].Segments = []Segment{{Text: s, Hit: true}, {Text: s}}
+		d.Groups[0].Hits[0].Prefix = s
+		d.Groups[0].Hits[0].Name = s
+		out := renderSearch(t, d)
+		esc := template.HTMLEscapeString(s)
+		if strings.Contains(out, "<script>x") || strings.Contains(out, "<mark><mark>") {
+			t.Errorf("%q: unescaped text", s)
+		}
+		if !strings.Contains(out, `value="`+esc+`"`) {
+			t.Errorf("%q: input value not escaped:\n%s", s, out)
+		}
+		if !strings.Contains(out, "<mark>"+esc+"</mark>"+esc+"</bdi></a>") {
+			t.Errorf("%q: segments not escaped inside bdi:\n%s", s, out)
+		}
+		if n := strings.Count(out, "<mark>"); n != 1 {
+			t.Errorf("%q: %d <mark> tags, want 1", s, n)
+		}
+	}
+}

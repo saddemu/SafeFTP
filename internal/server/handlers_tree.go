@@ -86,11 +86,14 @@ func (s *server) redirectDir(w http.ResponseWriter, t resolve.Target) {
 // pageValues returns the raw values of every "page" query parameter.
 // Keys are decoded like url.ParseQuery does; an undecodable key is some
 // other parameter. Values stay raw.
-func pageValues(rawQuery string) []string {
+func pageValues(rawQuery string) []string { return queryValues(rawQuery, "page") }
+
+// queryValues returns the raw values of every parameter named name.
+func queryValues(rawQuery, name string) []string {
 	var vals []string
 	for kv := range strings.SplitSeq(rawQuery, "&") {
 		k, v, _ := strings.Cut(kv, "=")
-		if key, err := url.QueryUnescape(k); err == nil && key == "page" {
+		if key, err := url.QueryUnescape(k); err == nil && key == name {
 			vals = append(vals, v)
 		}
 	}
@@ -133,13 +136,13 @@ func (s *server) listing(w http.ResponseWriter, r *http.Request, t resolve.Targe
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			s.log.LogAttrs(r.Context(), slog.LevelWarn, "listing deadline exceeded")
-			s.writeError(w, r, http.StatusServiceUnavailable)
+			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable)
 		case errors.Is(err, context.Canceled):
 			s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing canceled")
-			s.writeError(w, r, http.StatusServiceUnavailable)
+			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable)
 		default:
 			s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing failed", slog.String("reason", err.Error()))
-			s.writeError(w, r, http.StatusNotFound)
+			s.writeErrorLang(w, r, lang, http.StatusNotFound)
 		}
 		return
 	}
@@ -155,10 +158,10 @@ func (s *server) listing(w http.ResponseWriter, r *http.Request, t resolve.Targe
 	var buf bytes.Buffer
 	if err := s.render.Index(&buf, s.indexData(t, pg, lang)); err != nil {
 		s.log.LogAttrs(r.Context(), slog.LevelError, "render failed", slog.String("err", err.Error()))
-		s.writeError(w, r, http.StatusInternalServerError)
+		s.writeErrorLang(w, r, lang, http.StatusInternalServerError)
 		return
 	}
-	s.writeHTML(w, r, http.StatusOK, buf.Bytes())
+	s.writeHTML(w, r, buf.Bytes())
 }
 
 func (s *server) indexData(t resolve.Target, pg listing.Page, lang i18n.Lang) web.IndexData {
@@ -216,13 +219,5 @@ func humanTitle(names []string) string {
 	return "/ " + strings.Join(iso, " / ") + " /"
 }
 
-// stripBidi removes the explicit bidi formatting controls U+202A-U+202E
-// and U+2066-U+2069.
-func stripBidi(s string) string {
-	return strings.Map(func(r rune) rune {
-		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
-			return -1
-		}
-		return r
-	}, s)
-}
+// stripBidi removes the explicit bidi formatting controls; see web.StripBidi.
+func stripBidi(s string) string { return web.StripBidi(s) }

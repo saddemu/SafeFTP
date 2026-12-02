@@ -18,6 +18,8 @@ const (
 	maxLogPath = 512
 	// maxLogPage bounds the logged page parameter.
 	maxLogPage = 16
+	// maxLogQuery bounds the logged search query, in runes.
+	maxLogQuery = 100
 	// maxLogMethod bounds the logged method (405 lines carry arbitrary tokens).
 	maxLogMethod = 32
 )
@@ -108,6 +110,11 @@ func (s *server) accessLog(next http.Handler) http.Handler {
 			)
 			if vals := pageValues(r.URL.RawQuery); len(vals) > 0 {
 				attrs = append(attrs, slog.String("page", truncate(vals[0], maxLogPage)))
+			}
+			if s.cfg.Log.Queries && isSearchPath(path) {
+				if q, ok := logQuery(r.URL.RawQuery); ok {
+					attrs = append(attrs, slog.String("q", q))
+				}
 			}
 			level := slog.LevelInfo
 			if st.debug {

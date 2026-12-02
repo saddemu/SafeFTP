@@ -17,7 +17,8 @@ import (
 	"github.com/saddemu/safeftp/internal/resolve"
 )
 
-func hasVary(h interface{ Values(string) []string }, token string) bool {
+// hasVary reports whether any Vary line of h lists token.
+func hasVary(h http.Header, token string) bool {
 	for _, v := range h.Values("Vary") {
 		for p := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(p), token) {
@@ -90,10 +91,10 @@ func TestHTMLGzip(t *testing.T) {
 		// pinned with synthetic bodies of 1023 and 1024 bytes.
 		f.s.testRoutes = map[string]http.HandlerFunc{
 			"/-/small": func(w http.ResponseWriter, r *http.Request) {
-				f.s.writeHTML(w, r, 200, bytes.Repeat([]byte("a"), 1023))
+				f.s.writeHTML(w, r, bytes.Repeat([]byte("a"), 1023))
 			},
 			"/-/exact": func(w http.ResponseWriter, r *http.Request) {
-				f.s.writeHTML(w, r, 200, bytes.Repeat([]byte("a"), 1024))
+				f.s.writeHTML(w, r, bytes.Repeat([]byte("a"), 1024))
 			},
 		}
 		small := f.do("GET", "/-/small", "Accept-Encoding", "gzip")
@@ -179,10 +180,17 @@ func TestListingCanceledClient(t *testing.T) {
 	}
 	rec := f.do("GET", "/iso/linux/")
 	checkErrorResponse(t, "canceled", rec, 503)
+	var found bool
 	for _, r := range logRecords(t, f.logs.String()) {
-		if r["msg"] == "listing canceled" && r["level"] != "DEBUG" {
-			t.Errorf("canceled logged at %v, want DEBUG", r["level"])
+		if r["msg"] == "listing canceled" {
+			found = true
+			if r["level"] != "DEBUG" {
+				t.Errorf("canceled logged at %v, want DEBUG", r["level"])
+			}
 		}
+	}
+	if !found {
+		t.Error("no \"listing canceled\" record")
 	}
 }
 
@@ -205,5 +213,30 @@ func TestListingPanicKeepsStack(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no panic record")
+	}
+}
+
+func TestListingNotModifiedHeaders(t *testing.T) {
+	f := newFixture(t)
+	etag := f.do("GET", "/iso/linux/").Header().Get("Etag")
+	if etag == "" {
+		t.Fatal("no ETag")
+	}
+	for _, ae := range []string{"", "gzip"} {
+		rec := f.do("GET", "/iso/linux/", "If-None-Match", etag, "Accept-Encoding", ae)
+		h := rec.Header()
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("AE %q: %d, %d body bytes", ae, rec.Code, rec.Body.Len())
+		}
+		if !hasVary(h, "Accept-Encoding") {
+			t.Errorf("AE %q: 304 Vary = %q, want Accept-Encoding", ae, h.Values("Vary"))
+		}
+		if v := h.Values("Content-Encoding"); len(v) != 0 {
+			t.Errorf("AE %q: 304 carries Content-Encoding %q", ae, v)
+		}
+		if v := h.Values("Content-Length"); len(v) != 0 {
+			t.Errorf("AE %q: 304 carries Content-Length %q", ae, v)
+		}
+		checkSecurityHeaders(t, "304", h, false)
 	}
 }

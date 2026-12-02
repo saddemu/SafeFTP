@@ -43,7 +43,7 @@ func TestKeyParity(t *testing.T) {
 			t.Errorf("key %q missing in en", k)
 		}
 	}
-	if len(en) != 42 {
+	if len(en) != 51 {
 		t.Errorf("unexpected key count %d", len(en))
 	}
 }
@@ -115,10 +115,8 @@ func TestN(t *testing.T) {
 }
 
 func TestDate(t *testing.T) {
-	loc, err := time.LoadLocation("Europe/Rome")
-	if err != nil {
-		t.Skip("tzdata unavailable")
-	}
+	// A fixed offset, so the test never depends on installed tzdata.
+	loc := time.FixedZone("CET", 3600)
 	ts := time.Date(2026, 11, 30, 13, 5, 0, 0, time.UTC)
 	if got := For(En).Date(ts, loc); got != "30 Nov 2026 14:05" {
 		t.Fatalf("en: %q", got)
@@ -128,5 +126,10 @@ func TestDate(t *testing.T) {
 	}
 	if got := For(En).Date(time.Time{}, loc); got != "" {
 		t.Fatalf("zero: %q", got)
+	}
+	// A nil location means UTC, whatever zone the instant carries.
+	local := ts.In(loc)
+	if got := For(En).Date(local, nil); got != "30 Nov 2026 13:05" {
+		t.Fatalf("nil loc: %q", got)
 	}
 }

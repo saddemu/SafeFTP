@@ -194,6 +194,9 @@ func TestValidate(t *testing.T) {
 		{"bad cidr", func(c *Config) { c.TrustedProxies = []string{"192.0.2.0/33"} }, "invalid trusted_proxies"},
 		{"good cidr", func(c *Config) { c.TrustedProxies = []string{"172.30.53.1/32", "2001:db8::/32"} }, ""},
 		{"bad hidden pattern", func(c *Config) { c.HiddenPatterns = []string{"["} }, "invalid hidden pattern"},
+		// Fold soundness is the resolver's check; config only needs valid globs.
+		{"hidden escaped backslash then class", func(c *Config) { c.HiddenPatterns = []string{`\\[^x]`} }, ""},
+		{"hidden escaped caret in class", func(c *Config) { c.HiddenPatterns = []string{`[\^]`} }, ""},
 		{"bad language", func(c *Config) { c.Language = "fr" }, "invalid language"},
 		{"good language", func(c *Config) { c.Language = "it" }, ""},
 		{"bad timezone", func(c *Config) { c.Timezone = "Mars/Base" }, "invalid timezone"},
