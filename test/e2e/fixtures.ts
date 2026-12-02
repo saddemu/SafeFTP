@@ -1,8 +1,11 @@
+import AxeBuilder from "@axe-core/playwright";
 import {
+	type APIRequestContext,
 	type BrowserContext,
 	test as base,
 	expect,
 	type Locator,
+	type Page,
 } from "@playwright/test";
 
 // Every test fails on any console error or uncaught page error. The one
@@ -81,4 +84,23 @@ export async function expectCopiedLifecycle(
 		await expect(link).toHaveClass(/copied/, { timeout: 100 });
 	}
 	await expect(link).not.toHaveClass(/copied/, { timeout: 4000 });
+}
+
+// Waits (by polling, never sleeping) until the scanner has built the first
+// search index, so a search never races the startup scan.
+export async function searchReady(request: APIRequestContext): Promise<void> {
+	await expect
+		.poll(async () => {
+			const res = await request.get("/-/api/search?q=deb");
+			return ((await res.json()) as { ready: boolean }).ready;
+		})
+		.toBe(true);
+}
+
+const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"];
+
+// The one axe configuration for every spec: WCAG 2.2 AA must report nothing.
+export async function expectNoAxeViolations(page: Page): Promise<void> {
+	const results = await new AxeBuilder({ page }).withTags(AXE_TAGS).analyze();
+	expect(results.violations).toEqual([]);
 }

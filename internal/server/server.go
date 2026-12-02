@@ -13,6 +13,7 @@ import (
 	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/listing"
 	"github.com/saddemu/safeftp/internal/resolve"
+	"github.com/saddemu/safeftp/internal/search"
 	"github.com/saddemu/safeftp/internal/web"
 )
 
@@ -26,6 +27,10 @@ type Options struct {
 	Logger   *slog.Logger // nil means slog.Default()
 	Version  string       // build version, feeds listing ETag
 	Assets   *web.Assets  // built front-end files; required
+
+	// Search returns the current search index; ok is false until the first
+	// scan completes. A nil Search means search is never ready.
+	Search func() (*search.Index, bool)
 }
 
 type server struct {
@@ -36,11 +41,14 @@ type server struct {
 	render    *web.Renderer
 	assets    *web.Assets
 	loc       *time.Location
-	renderKey string                       // render inputs other than directory and language
-	pages     map[i18n.Lang]map[int][]byte // generic error pages, rendered once per language
+	renderKey string                            // render inputs other than directory and language
+	pages     map[i18n.Lang]map[int]genericPage // generic error pages, rendered once per language
 	clientIP  ClientIPFunc
 	html      *RateLimiter
 	dl        *DownloadLimiter
+
+	// search is never nil: newServer substitutes a "not ready" func.
+	search func() (*search.Index, bool)
 
 	// list is listing.List; tests replace it to inject failures.
 	list func(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (listing.Page, error)
@@ -83,7 +91,12 @@ func newServer(o Options) (*server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	searchFn := o.Search
+	if searchFn == nil {
+		searchFn = func() (*search.Index, bool) { return nil, false }
+	}
 	s := &server{
+		search:   searchFn,
 		cfg:      o.Config,
 		res:      o.Resolver,
 		log:      logger,
@@ -98,7 +111,7 @@ func newServer(o Options) (*server, error) {
 	}
 	s.renderKey = computeRenderKey(o.Version, o.Config.SiteName, o.Resolver.Sections(),
 		o.Config.BaseURL, o.Config.Timezone, o.Assets.Digest())
-	s.pages = make(map[i18n.Lang]map[int][]byte, len(langs))
+	s.pages = make(map[i18n.Lang]map[int]genericPage, len(langs))
 	for _, l := range langs {
 		if s.pages[l], err = renderErrorPages(rd, s.chromeFor(l)); err != nil {
 			return nil, fmt.Errorf("server: %w", err)
@@ -143,6 +156,14 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.healthz(w, r)
 		return
 	}
+	switch raw {
+	case searchPath:
+		s.searchRoute(w, r, false)
+		return
+	case searchAPIPath:
+		s.searchRoute(w, r, true)
+		return
+	}
 	if h, ok := s.testRoutes[raw]; ok {
 		h(w, r)
 		return
@@ -152,7 +173,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(raw, "/-/") {
-		// Search and sums arrive in later milestones.
+		// Checksum routes arrive in a later milestone.
 		s.treeNotFound(w, r, raw, nil)
 		return
 	}

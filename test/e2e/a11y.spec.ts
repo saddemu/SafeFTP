@@ -1,18 +1,40 @@
-import AxeBuilder from "@axe-core/playwright";
-import { expect, test } from "./fixtures";
+import { expect, expectNoAxeViolations, searchReady, test } from "./fixtures";
 
 const PAGES = ["/", "/iso/linux/", "/media/films/", "/no/such/page"];
-const TAGS = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"];
 
 for (const path of PAGES) {
 	for (const width of [1280, 320]) {
 		test(`axe: ${path} at ${width}px has no violations`, async ({ page }) => {
 			await page.setViewportSize({ width, height: 720 });
 			await page.goto(path);
-			const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-			expect(results.violations).toEqual([]);
+			await expectNoAxeViolations(page);
 		});
 	}
+}
+
+// The server-rendered search page (the live results are checked in search.spec).
+for (const width of [1280, 320]) {
+	test(`axe: search results page at ${width}px has no violations`, async ({
+		page,
+		request,
+	}) => {
+		await searchReady(request);
+		await page.setViewportSize({ width, height: 720 });
+		await page.goto("/-/search?q=deb");
+		await expect(page.locator(".table-wrap a.name mark")).toHaveText("deb");
+		await expectNoAxeViolations(page);
+	});
+
+	test(`axe: search page with no match at ${width}px has no violations`, async ({
+		page,
+		request,
+	}) => {
+		await searchReady(request);
+		await page.setViewportSize({ width, height: 720 });
+		await page.goto("/-/search?q=zzqq");
+		await expect(page.locator("main")).toContainText("No files match.");
+		await expectNoAxeViolations(page);
+	});
 }
 
 test("the error page heading matches the breadcrumb heading (22px/500)", async ({

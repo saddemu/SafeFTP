@@ -42,6 +42,7 @@ func TestStaticServe(t *testing.T) {
 					t.Fatalf("status %d", rec.Code)
 				}
 				h := rec.Header()
+				checkSecurityHeaders(t, "static "+tc.name+" "+method, h, false)
 				exp := map[string]string{
 					"Cache-Control":    "public, max-age=31536000, immutable",
 					"Vary":             "Accept-Encoding",

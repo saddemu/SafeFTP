@@ -1,8 +1,10 @@
 // Copy-link enhancement. Without JavaScript the icon is a plain link to the file.
 const COPIED_MS = 1500;
 const FADE_MS = 160;
+const SAY_MS = 50;
 
 interface State {
+	say?: number;
 	hide?: number;
 	remove?: number;
 }
@@ -18,7 +20,9 @@ function reducedMotion(): boolean {
 // The visual tip sits inside the link but is hidden from assistive technology,
 // so it never joins the link's accessible name; the "copied" announcement goes
 // through this one page-level polite live region instead.
-function createStatus(doc: Document): HTMLElement {
+export function pageStatus(doc: Document): HTMLElement {
+	const existing = doc.querySelector<HTMLElement>("body > div.vh[role=status]");
+	if (existing) return existing;
 	const status = doc.createElement("div");
 	status.className = "vh";
 	status.setAttribute("role", "status");
@@ -29,6 +33,7 @@ function createStatus(doc: Document): HTMLElement {
 function showCopied(link: HTMLAnchorElement, status: HTMLElement): void {
 	const state = states.get(link) ?? {};
 	states.set(link, state);
+	window.clearTimeout(state.say);
 	window.clearTimeout(state.hide);
 	window.clearTimeout(state.remove);
 
@@ -41,7 +46,12 @@ function showCopied(link: HTMLAnchorElement, status: HTMLElement): void {
 	}
 	const label = link.dataset.labelCopied ?? "";
 	tip.textContent = label;
-	status.textContent = label;
+	// A live region announces changes only: empty it first, then refill it a
+	// moment later, so a repeated "copied" is announced again.
+	status.textContent = "";
+	state.say = window.setTimeout(() => {
+		status.textContent = label;
+	}, SAY_MS);
 	announced = link;
 	// Commit the hidden state so adding .copied transitions instead of snapping.
 	void tip.offsetWidth;
@@ -117,7 +127,7 @@ function relabel(doc: Document): void {
 
 export function initCopyLinks(doc: Document): void {
 	relabel(doc);
-	const status = createStatus(doc);
+	const status = pageStatus(doc);
 	doc.addEventListener("click", (event) => {
 		if (
 			event.button !== 0 ||

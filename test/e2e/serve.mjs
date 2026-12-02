@@ -16,6 +16,7 @@ mkdirSync(join(linux, "many"), { recursive: true });
 mkdirSync(films, { recursive: true });
 
 writeFileSync(join(linux, "hello.txt"), "hello\n");
+writeFileSync(join(linux, "debian.txt"), "debian\n");
 const big = Buffer.alloc(3 * 1024 * 1024);
 for (let i = 0; i < big.length; i++) big[i] = i % 251;
 writeFileSync(join(linux, "big.bin"), big);
@@ -86,7 +87,12 @@ child.on("exit", (code, signal) => {
 // Announce readiness once the health check answers: Lighthouse CI waits for
 // this line on stdout (Playwright polls the health URL itself).
 const health = `http://127.0.0.1:${port}/-/healthz`;
+// Playwright's webServer timeout hides the server's stderr, so when the
+// process is still running but not healthy after this long, print its log tail.
+const unhealthyMs = Number(process.env.E2E_UNHEALTHY_MS ?? 10000);
 async function announceReady() {
+	const started = Date.now();
+	let warned = false;
 	for (let i = 0; i < 300 && !cleaned; i++) {
 		try {
 			const res = await fetch(health);
@@ -96,6 +102,12 @@ async function announceReady() {
 			}
 		} catch {
 			// not listening yet
+		}
+		if (!warned && Date.now() - started >= unhealthyMs) {
+			warned = true;
+			process.stderr.write(
+				`serve.mjs: safeftp is running but not healthy after ${unhealthyMs} ms; log tail:\n${log}\n`,
+			);
 		}
 		await new Promise((r) => setTimeout(r, 100));
 	}

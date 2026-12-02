@@ -8,6 +8,7 @@ TOOLS := go tool -modfile=tools/go.mod
 # golangci-lint lives in its own modfile: its dependencies conflict with gitleaks and actionlint.
 GOLANGCI := go tool -modfile=tools/golangci/go.mod golangci-lint
 RESOLVE_PKG := github.com/saddemu/safeftp/internal/resolve
+SEARCH_PKG := github.com/saddemu/safeftp/internal/search
 
 .PHONY: all tools fmt lint test fuzz scan build bench web lint-web web-repro e2e lhci
 
@@ -68,6 +69,7 @@ test: web
 	else \
 		echo "coverage gate skipped: internal/resolve has no Go files yet"; \
 	fi
+	bash scripts/coverage-gate.sh coverage.out $(SEARCH_PKG) 90
 
 fuzz:
 	@set -euo pipefail; \

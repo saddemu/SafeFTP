@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { abs, expect, test } from "./fixtures";
+import { abs, expect, searchReady, test } from "./fixtures";
 
 test.beforeEach(async ({ page }) => {
 	await page.goto("/");
@@ -66,4 +66,14 @@ test("the search form is present with a submit button", async ({ page }) => {
 		"type",
 		"submit",
 	);
+});
+
+test("searching works without JavaScript", async ({ page, request }) => {
+	await searchReady(request);
+	await page.locator("#q").fill("deb");
+	await page.locator("#q").press("Enter");
+	await expect(page).toHaveURL(/\/-\/search\?q=deb$/);
+	await expect(page.locator(".count")).toHaveText("1 result");
+	await expect(page.locator(".table-wrap a.name mark")).toHaveText("deb");
+	await expect(page.locator("#live-results")).toHaveCount(0);
 });

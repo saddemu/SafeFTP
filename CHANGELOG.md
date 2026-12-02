@@ -39,9 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JavaScript, with axe and html-validate) and `make lhci` (Lighthouse accessibility and
   best-practices >= 0.95, CLS <= 0.01).
 - CI jobs `web` and `e2e`, and CodeQL `analyze (javascript-typescript)`.
+- Search: an in-memory index of the files the listing shows (regular, non-hidden; an
+  unreadable file is still listed and found, its download returns 404) (`internal/search`)
+  with accent- and case-insensitive AND matching, literal queries, a cap of 200 results grouped by
+  section, and exact highlighting; HTML page at `/-/search` and JSON at `/-/api/search`.
+- Scanner (`internal/scanner`): builds the index at startup and rescans every
+  `rescan_interval`; symlinked directories are never descended; 200,000-file cap.
+- Live search: results as you type (150 ms debounce, aborted stale requests, listing
+  restored on clear or Escape), with the HTML page as the no-JavaScript fallback.
+- `log.queries` (default `false`) opts in to logging search queries.
 
 ### Changed
 
+- Generic error pages are precompressed per language at startup instead of per request.
 - `http.TimeoutHandler` is replaced by a context deadline (`handler_timeout`) checked
   cooperatively by the listing code; a deadline or cancellation gives the generic 503.
 - HTML responses of 1 KiB or more are gzip-compressed when the client accepts it

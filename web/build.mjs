@@ -1,34 +1,51 @@
 // Builds the fingerprinted frontend assets into web/dist (deterministic output).
-import { existsSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { brotliCompress, constants, gzip } from "node:zlib";
 import { build } from "esbuild";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const outdir = process.env.WEB_OUTDIR
-	? resolve(process.env.WEB_OUTDIR)
-	: join(root, "web", "dist");
+const root = realpathSync(
+	resolve(dirname(fileURLToPath(import.meta.url)), ".."),
+);
 const src = join(root, "web", "src");
 const brotli = promisify(brotliCompress);
 const gz = promisify(gzip);
 const precompressed = new Set([".css", ".js", ".svg"]);
 
-// Only wipe a directory that is clearly a build output: web/dist, anything under
-// .cache/, or a directory already marked with .keep.
-const inside = (base, p) => p === base || p.startsWith(base + sep);
-if (
-	outdir !== join(root, "web", "dist") &&
-	!inside(join(root, ".cache"), outdir) &&
-	!existsSync(join(outdir, ".keep"))
-) {
-	console.error(
-		`web build: refusing to wipe WEB_OUTDIR=${outdir}: it must be web/dist, under .cache/, or contain .keep`,
-	);
+// Only wipe a build output: web/dist itself, or a path strictly under .cache/.
+// Paths are compared by realpath of the deepest existing ancestor, and a
+// symlinked outdir is refused, so a link cannot redirect the wipe elsewhere.
+const requested = process.env.WEB_OUTDIR
+	? resolve(process.env.WEB_OUTDIR)
+	: join(root, "web", "dist");
+const refuse = (why) => {
+	console.error(`web build: refusing to wipe WEB_OUTDIR=${requested}: ${why}`);
 	process.exit(1);
+};
+// lstat, not existsSync: a dangling symlink must count as present.
+const present = (p) => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+if (lstatSync(requested, { throwIfNoEntry: false })?.isSymbolicLink())
+	refuse("it is a symlink");
+// Resolve the deepest existing ancestor, then re-append the missing tail.
+let existing = requested;
+const tail = [];
+while (!present(existing)) {
+	tail.unshift(basename(existing));
+	existing = dirname(existing);
 }
+let realExisting;
+try {
+	realExisting = realpathSync(existing);
+} catch {
+	refuse("its path cannot be resolved (dangling symlink?)");
+}
+const outdir = join(realExisting, ...tail);
+const cache = join(root, ".cache");
+if (outdir !== join(root, "web", "dist") && !outdir.startsWith(cache + sep))
+	refuse("it must be web/dist or strictly under .cache/");
 await mkdir(outdir, { recursive: true });
 
 // Remove everything except .keep so stale hashed files never ship.

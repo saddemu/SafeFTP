@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/saddemu/safeftp/internal/i18n"
@@ -50,6 +51,41 @@ type Chrome struct {
 	TZ       string
 	Sections []string // nav
 	Active   string   // active section or ""
+	// Query is the current search text for the header form's input; ""
+	// everywhere except the search page. Untrusted: escaped by the template.
+	Query string
+}
+
+// Segment is a run of a hit's relative path, flagged when it matched.
+type Segment struct {
+	Text string
+	Hit  bool
+}
+
+// SearchHit is one search result. Row.Href is an absolute, escaped path and
+// Row.CopyURL its base_url form; Prefix is the muted "/section/source/" and
+// the segments concatenate to the path relative to the source.
+type SearchHit struct {
+	Row
+	Prefix   string
+	Segments []Segment
+}
+
+// SearchGroup holds the hits of one section.
+type SearchGroup struct {
+	Section string
+	Hits    []SearchHit
+}
+
+// SearchData is the view model of the search page. Message, when set,
+// replaces the result count (rejected query, nothing found, index building).
+type SearchData struct {
+	Chrome
+	Message   string
+	Total     int
+	Limit     int // the result cap, named in the truncation note
+	Truncated bool
+	Groups    []SearchGroup
 }
 
 // IndexData is the view model of a directory/section listing.
@@ -75,8 +111,20 @@ func (e ErrorData) ErrorTitle() string { return e.L.T("error." + strconv.Itoa(e.
 // Renderer holds the templates, parsed once at startup.
 type Renderer struct {
 	index  *template.Template
+	search *template.Template
 	err    *template.Template
 	assets *Assets
+}
+
+// StripBidi removes the explicit bidi formatting controls U+202A-U+202E and
+// U+2066-U+2069, which would reorder surrounding text such as a tab title.
+func StripBidi(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func (r *Renderer) funcs() template.FuncMap {
@@ -88,15 +136,17 @@ func (r *Renderer) funcs() template.FuncMap {
 			}
 			return u, nil
 		},
+		"stripBidi":  StripBidi,
 		"humanSize":  HumanSize,
 		"isoTime":    isoTime,
 		"pathEscape": url.PathEscape,
+		"rowCtx":     func(row Row, c Chrome) rowContext { return rowContext{Row: row, L: c.L, Loc: c.Loc} },
 	}
 }
 
 func (r *Renderer) parse(page string) (*template.Template, error) {
 	return template.New("layout.html").Funcs(r.funcs()).ParseFS(templateFS,
-		"templates/layout.html", "templates/icons.html", "templates/"+page)
+		"templates/layout.html", "templates/icons.html", "templates/rows.html", "templates/"+page)
 }
 
 // NewRenderer parses the embedded templates; a is the asset set whose
@@ -110,6 +160,9 @@ func NewRenderer(a *Assets) (*Renderer, error) {
 	if r.index, err = r.parse("index.html"); err != nil {
 		return nil, fmt.Errorf("web: parse index: %w", err)
 	}
+	if r.search, err = r.parse("search.html"); err != nil {
+		return nil, fmt.Errorf("web: parse search: %w", err)
+	}
 	if r.err, err = r.parse("error.html"); err != nil {
 		return nil, fmt.Errorf("web: parse error: %w", err)
 	}
@@ -118,6 +171,16 @@ func NewRenderer(a *Assets) (*Renderer, error) {
 
 // Index renders a listing page. Nothing is written to w on error.
 func (r *Renderer) Index(w io.Writer, d IndexData) error { return exec(w, r.index, d) }
+
+// Search renders the search page. Nothing is written to w on error.
+func (r *Renderer) Search(w io.Writer, d SearchData) error { return exec(w, r.search, d) }
+
+// rowContext is what the shared row partials need besides the row itself.
+type rowContext struct {
+	Row
+	L   *i18n.Catalog
+	Loc *time.Location
+}
 
 // Error renders the generic error page. Nothing is written to w on error.
 func (r *Renderer) Error(w io.Writer, d ErrorData) error { return exec(w, r.err, d) }

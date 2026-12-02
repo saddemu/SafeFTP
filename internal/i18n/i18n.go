@@ -109,10 +109,14 @@ func (c *Catalog) N(key string, n int) string {
 	return c.T(key+".other", n)
 }
 
-// Date formats t in loc as "<day> <month> <year> <HH:MM>"; a zero t yields "".
+// Date formats t in loc as "<day> <month> <year> <HH:MM>"; a zero t yields
+// "" and a nil loc means UTC.
 func (c *Catalog) Date(t time.Time, loc *time.Location) string {
 	if t.IsZero() {
 		return ""
+	}
+	if loc == nil {
+		loc = time.UTC
 	}
 	t = t.In(loc)
 	return fmt.Sprintf("%d %s %d %02d:%02d", t.Day(), c.T("month."+strconv.Itoa(int(t.Month()))), t.Year(), t.Hour(), t.Minute())

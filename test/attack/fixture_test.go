@@ -27,6 +27,7 @@ import (
 	"github.com/saddemu/safeftp/internal/config"
 	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/resolve"
+	"github.com/saddemu/safeftp/internal/scanner"
 	"github.com/saddemu/safeftp/internal/server"
 	"github.com/saddemu/safeftp/internal/web"
 	webdist "github.com/saddemu/safeftp/web"
@@ -82,7 +83,7 @@ var errorTitles = map[int]string{
 //	<tmp>/root                       source iso/linux
 //	  a.iso, sub/b.iso, empty.iso, big.iso   served files (big.iso sparse)
 //	  evil.html, evil.svg            active content, must stay a download
-//	  .env, sub/.env, x.part, Thumbs.db   sentinelHidden
+//	  .env, sub/.env, x.part, Thumbs.db, .git/config   sentinelHidden
 //	  link-out -> ../outside/secret.txt, abs-out -> <tmp>/outside,
 //	  link-up -> .., link-in -> a.iso, link-sub -> sub, pipe-link -> pipe
 //	  pipe (FIFO), sock (unix socket), hostile names
@@ -123,7 +124,7 @@ func newFixture(t *testing.T) *fixture {
 	mustWrite(t, filepath.Join(fx.root, "empty.iso"), nil)
 	mustWrite(t, filepath.Join(fx.root, "evil.html"), []byte(evilHTML))
 	mustWrite(t, filepath.Join(fx.root, "evil.svg"), []byte(evilSVG))
-	for _, n := range []string{".env", "sub/.env", "x.part", "Thumbs.db"} {
+	for _, n := range []string{".env", "sub/.env", "x.part", "Thumbs.db", ".git/config"} {
 		mustWrite(t, filepath.Join(fx.root, filepath.FromSlash(n)), []byte(sentinelHidden+"\n"))
 	}
 	big, err := os.Create(filepath.Join(fx.root, "big.iso"))
@@ -226,7 +227,14 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 	if err != nil {
 		t.Fatalf("assets (run make web): %v", err)
 	}
+	// The index comes from a real scan of the fixture, so search rows see
+	// exactly what the scanner's eligibility rules let through.
+	sc := scanner.New(res, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, err := sc.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
 	h, err := server.New(server.Options{
+		Search:   sc.Current,
 		Config:   cfg,
 		Resolver: res,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -447,6 +455,14 @@ func (in *instance) check(t *testing.T, rw row, r response, wantStatus []int) {
 		t.Errorf("status %d, want one of %v; response %q", r.status, wantStatus, truncateBytes(r.raw, 300))
 	}
 	lower := bytes.ToLower(r.raw)
+	if slices.Contains(r.header.Values("Content-Encoding"), "gzip") {
+		// The raw bytes are compressed; scan the decoded body too.
+		plain, err := gunzipBody(r.body)
+		if err != nil {
+			t.Errorf("gunzip response body: %v", err)
+		}
+		lower = append(lower, bytes.ToLower(plain)...)
+	}
 	for _, s := range append(slices.Clone(in.fx.leaks), rw.forbid...) {
 		if bytes.Contains(lower, []byte(strings.ToLower(s))) {
 			t.Errorf("response leaks %q", s)

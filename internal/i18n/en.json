@@ -40,5 +40,14 @@
   "month.9": "Sep",
   "month.10": "Oct",
   "month.11": "Nov",
-  "month.12": "Dec"
+  "month.12": "Dec",
+  "search.title": "Search",
+  "search.results.one": "{0} result",
+  "search.results.other": "{0} results",
+  "search.none": "No files match.",
+  "search.short": "Type at least 2 characters.",
+  "search.long": "Use at most 100 characters.",
+  "search.invalid": "This search is not valid.",
+  "search.building": "The search index is being built. Try again shortly.",
+  "search.truncated": "Showing the first {0} results. Refine the search."
 }

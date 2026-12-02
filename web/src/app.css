@@ -92,6 +92,12 @@ h1 {
 }
 
 /* Utilities */
+/* Author display rules (flex, grid) would otherwise beat the hidden attribute. */
+[hidden] {
+	/* biome-ignore lint/complexity/noImportantStyles: [hidden] must win over any display rule */
+	display: none !important;
+}
+
 .vh,
 .vh-focusable:not(:focus-visible) {
 	position: absolute;
@@ -296,12 +302,20 @@ table.listing {
 	opacity: 1;
 }
 
-a.name {
+a.name,
+span.name {
 	display: block;
 	max-width: 48ch;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+
+ul.live-list a.name,
+ul.live-list span.name {
+	flex: 1;
+	max-width: none;
+	min-width: 0;
 }
 
 .row.dir a.name {
@@ -398,6 +412,48 @@ label.copy-fallback input {
 	font: inherit;
 }
 
+/* Search results */
+h2 {
+	margin: 24px 0 0;
+	font-size: 14px;
+	font-weight: 500;
+	overflow-wrap: anywhere;
+}
+
+span.dir {
+	color: var(--muted);
+}
+
+mark {
+	background: transparent;
+	color: var(--fg);
+	text-decoration: underline;
+	text-decoration-color: var(--accent);
+	text-decoration-thickness: 2px;
+	text-underline-offset: 3px;
+}
+
+.note {
+	color: var(--muted);
+}
+
+#live-results .count {
+	margin: 8px 0 0;
+}
+
+ul.live-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+ul.live-list li {
+	display: flex;
+	align-items: center;
+	min-height: 44px;
+	border-bottom: 1px solid var(--row-rule);
+}
+
 /* Pagination and footer */
 nav.pages {
 	display: flex;
@@ -442,5 +498,49 @@ footer.site {
 		transition:
 			opacity 160ms ease-out,
 			transform 160ms ease-out;
+	}
+
+	@keyframes live-in {
+		from {
+			opacity: 0;
+			transform: translateY(4px);
+		}
+
+		to {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	ul.live-list li {
+		animation: live-in 160ms ease-out both;
+	}
+
+	ul.live-list li.n1 {
+		animation-delay: 17ms;
+	}
+
+	ul.live-list li.n2 {
+		animation-delay: 34ms;
+	}
+
+	ul.live-list li.n3 {
+		animation-delay: 51ms;
+	}
+
+	ul.live-list li.n4 {
+		animation-delay: 69ms;
+	}
+
+	ul.live-list li.n5 {
+		animation-delay: 86ms;
+	}
+
+	ul.live-list li.n6 {
+		animation-delay: 103ms;
+	}
+
+	ul.live-list li.n7 {
+		animation-delay: 120ms;
 	}
 }
