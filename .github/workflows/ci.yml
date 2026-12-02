@@ -86,6 +86,45 @@ jobs:
           set -euo pipefail
           go tool -modfile=tools/go.mod gitleaks git --redact --no-banner --config .gitleaks.toml
 
+  minisign:
+    name: minisign
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      SAFEFTP_REQUIRE_MINISIGN: '1'
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            tools/golangci/go.sum
+      - name: Install minisign and coreutils
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y minisign coreutils
+      - name: Interop tests
+        run: |
+          set -euo pipefail
+          go test -count=1 -run 'Interop|Golden|Sums' ./internal/minisign/ ./internal/integrity/ -v
+      - name: Served signatures verify with the real minisign
+        run: scripts/minisign-interop.sh
+        env:
+          CI: 'true'
+
   web:
     name: web
     runs-on: ubuntu-latest

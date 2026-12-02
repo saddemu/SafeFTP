@@ -77,3 +77,28 @@ test("searching works without JavaScript", async ({ page, request }) => {
 	await expect(page.locator(".table-wrap a.name mark")).toHaveText("deb");
 	await expect(page.locator("#live-results")).toHaveCount(0);
 });
+
+test("the footer SHA256SUMS link is a plain link that downloads the sums", async ({
+	page,
+	request,
+}) => {
+	await expect
+		.poll(
+			async () => (await request.get("/-/sums/iso/linux/SHA256SUMS")).status(),
+			{
+				timeout: 30000,
+			},
+		)
+		.toBe(200);
+	await page.goto("/iso/linux/");
+	const link = page.locator('footer a[href="/-/sums/iso/linux/SHA256SUMS"]');
+	await expect(link).toHaveCount(1);
+	const [download] = await Promise.all([
+		page.waitForEvent("download"),
+		link.click(),
+	]);
+	expect(download.suggestedFilename()).toBe("SHA256SUMS");
+	expect(await readFile(await download.path(), "utf8")).toContain(
+		"  hello.txt\n",
+	);
+});
