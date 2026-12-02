@@ -66,6 +66,9 @@ signing:
 YAML
 
 (cd "$root" && go build -o "$tmp/safeftp" ./cmd/safeftp)
+# The hasher skips files modified within 2 s of hashing ("racily clean"); the
+# fixture was just written and ctime cannot be backdated, so let it age first.
+sleep 3
 "$tmp/safeftp" serve -config "$tmp/config.yaml" >"$tmp/server.log" 2>&1 &
 server_pid=$!
 
