@@ -12,7 +12,7 @@ for p in .env .env.local x.key secrets/a coverage.out bin/safeftp web/dist/app.j
     fail=1
   fi
 done
-for p in .env.example config.yaml.example web/dist/.keep; do
+for p in .env.example config.yaml.example web/dist/.keep internal/minisign/testdata/test.key; do
   if git check-ignore -q --no-index -- "$p"; then
     echo "FAIL: expected NOT ignored: $p"
     fail=1
