@@ -200,6 +200,16 @@ func TestParsePrivateKey(t *testing.T) {
 	if _, err := ParsePrivateKeyFile(secretKeyFile(id, sk, "\x00\x00", func(b []byte) { b[len(b)-1] ^= 1 })); err == nil {
 		t.Error("bad checksum accepted")
 	}
+	// minisign -G -W leaves the checksum field all zero (real minisign 0.12).
+	zero := func(b []byte) { clear(b[len(b)-32:]) }
+	if _, err := ParsePrivateKeyFile(secretKeyFile(id, sk, "\x00\x00", zero)); err != nil {
+		t.Errorf("all-zero checksum rejected: %v", err)
+	}
+	// Any other wrong value (even one nonzero byte) is still rejected.
+	nz := func(b []byte) { clear(b[len(b)-32:]); b[len(b)-1] = 1 }
+	if _, err := ParsePrivateKeyFile(secretKeyFile(id, sk, "\x00\x00", nz)); err == nil {
+		t.Error("non-zero wrong checksum accepted")
+	}
 	if _, err := ParsePrivateKeyFile(secretKeyFile(id, sk, "Sc", nil)); !errors.Is(err, ErrEncryptedKey) {
 		t.Errorf("Sc: %v", err)
 	}

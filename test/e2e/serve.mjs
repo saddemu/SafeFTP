@@ -80,11 +80,9 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 // so let the fixture age past that window before the server starts.
 await new Promise((done) => setTimeout(done, 2500));
 
-child = spawn(
-	join(root, "bin", "safeftp"),
-	["serve", "-config", config],
-	{ stdio: ["ignore", "ignore", "pipe"] },
-);
+child = spawn(join(root, "bin", "safeftp"), ["serve", "-config", config], {
+	stdio: ["ignore", "ignore", "pipe"],
+});
 
 // Keep the server's log (stderr) out of the test output; show its tail only on failure.
 const maxLog = 64 * 1024;

@@ -121,7 +121,12 @@ func ParsePrivateKeyFile(b []byte) (PrivateKey, error) {
 	h.Write([]byte("Ed"))
 	h.Write(k.ID[:])
 	h.Write(sk)
-	if subtle.ConstantTimeCompare(h.Sum(nil), sum) != 1 {
+	// minisign 0.12 `-G -W` memsets the key struct and never computes the
+	// checksum, so an unencrypted key it generates carries 32 zero bytes there;
+	// `-C -W` keeps the real BLAKE2b one. Accept either, nothing else. The
+	// public-half check below is then the integrity check for zero-chk keys.
+	var zeroSum [32]byte
+	if subtle.ConstantTimeCompare(h.Sum(nil), sum) != 1 && subtle.ConstantTimeCompare(zeroSum[:], sum) != 1 {
 		return PrivateKey{}, errors.New("minisign: secret key checksum mismatch")
 	}
 	k.Key = ed25519.PrivateKey(append([]byte(nil), sk...))

@@ -109,7 +109,13 @@ func TestResumedDownloadVerifies(t *testing.T) {
 
 	bin, err := exec.LookPath("sha256sum")
 	if err != nil {
+		if os.Getenv("SAFEFTP_REQUIRE_MINISIGN") == "1" {
+			t.Fatal("sha256sum not installed but SAFEFTP_REQUIRE_MINISIGN=1")
+		}
 		t.Skip("sha256sum not installed; the CI minisign job runs this check")
+	}
+	if v, err := exec.Command(bin, "--version").CombinedOutput(); err == nil { //nolint:gosec // G204: binary from LookPath
+		t.Logf("using %s: %s", bin, strings.SplitN(string(v), "\n", 2)[0])
 	}
 	cmd := exec.Command(bin, "-c", "SHA256SUMS") //nolint:gosec // G204: binary from LookPath, fixed args
 	cmd.Dir = dir

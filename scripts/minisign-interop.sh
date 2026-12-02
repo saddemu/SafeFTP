@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Real-binary interop check: start safeftp with a freshly generated unencrypted
 # minisign key, download SHA256SUMS and SHA256SUMS.minisig over HTTP and verify
-# them with the real `minisign` and GNU `sha256sum`. Key material stays in a
+# them with the real `minisign` and coreutils (GNU or uutils) `sha256sum`. Key material stays in a
 # temp dir and is never printed. Without the tools the script skips (exit 0)
 # locally and fails when CI=true.
 set -euo pipefail
@@ -22,12 +22,12 @@ command -v python3 >/dev/null 2>&1 || missing "python3 not installed"
 command -v curl >/dev/null 2>&1 || missing "curl not installed"
 sha256sum_bin=
 for n in sha256sum gsha256sum; do
-  if command -v "$n" >/dev/null 2>&1 && "$n" --version 2>/dev/null | grep -q 'GNU coreutils'; then
+  if command -v "$n" >/dev/null 2>&1 && "$n" --version 2>/dev/null | grep -Eq 'GNU coreutils|uutils coreutils'; then
     sha256sum_bin=$n
     break
   fi
 done
-[ -n "$sha256sum_bin" ] || missing "GNU coreutils sha256sum not installed"
+[ -n "$sha256sum_bin" ] || missing "GNU/uutils coreutils sha256sum not installed"
 minisign -v
 
 tmp=$(mktemp -d)
@@ -96,7 +96,14 @@ case "$verify_out" in
   *) echo "minisign-interop: FAIL: trusted comment lacks $want_url" >&2; exit 1 ;;
 esac
 # The checksums must match the files; run in the directory the sums describe.
-(cd "$fixture" && "$sha256sum_bin" -c --strict "$tmp/out/SHA256SUMS")
+# (no --strict: uutils support is not guaranteed; assert the exit code and OK lines.)
+chk_out=$(cd "$fixture" && "$sha256sum_bin" -c "$tmp/out/SHA256SUMS")
+printf '%s\n' "$chk_out"
+if printf '%s\n' "$chk_out" | grep -v ': OK$' | grep -q .; then
+  echo "minisign-interop: FAIL: sha256sum -c reported a non-OK line" >&2
+  exit 1
+fi
+printf '%s\n' "$chk_out" | grep -q ': OK$' || { echo "minisign-interop: FAIL: no OK lines" >&2; exit 1; }
 
 # A tampered SUMS must fail verification.
 printf 'tamper\n' >>"$tmp/out/SHA256SUMS"

@@ -171,8 +171,9 @@ func TestSumsEscaping(t *testing.T) {
 		{"e\rf", "3", `\` + sum([]byte("3")) + `  e\rf` + "\n"},
 		{"plain", "4", sum([]byte("4")) + "  plain\n"},
 	}
-	// The exact-line assertion covers every case; the real sha256sum round
-	// trip skips the \r name, which older GNU coreutils do not unescape.
+	// The exact-line assertion pins the escaping for every case. The real
+	// sha256sum round trip uses plain names only: escaped names are unreachable
+	// through resolve.SafeName and uutils' escape handling is not guaranteed.
 	var body strings.Builder
 	var rt []tc
 	for _, c := range cases {
@@ -180,18 +181,18 @@ func TestSumsEscaping(t *testing.T) {
 		if got != c.line {
 			t.Fatalf("sumsLine(%q) = %q, want %q", c.name, got, c.line)
 		}
-		if !strings.Contains(c.name, "\r") {
+		if !strings.ContainsAny(c.name, "\\\n\r") {
 			body.WriteString(got)
 			rt = append(rt, c)
 		}
 	}
 
-	bin := gnuSha256sum()
+	bin := coreutilsSha256sum(t)
 	if bin == "" {
 		if os.Getenv("SAFEFTP_REQUIRE_MINISIGN") == "1" {
-			t.Fatal("no GNU coreutils sha256sum found but SAFEFTP_REQUIRE_MINISIGN=1")
+			t.Fatal("no GNU/uutils coreutils sha256sum found but SAFEFTP_REQUIRE_MINISIGN=1")
 		}
-		t.Skip("no GNU coreutils sha256sum/gsha256sum found; skipping the verification part")
+		t.Skip("no GNU/uutils coreutils sha256sum/gsha256sum found; skipping the verification part")
 	}
 	dir := t.TempDir()
 	for _, c := range rt {
@@ -206,19 +207,22 @@ func TestSumsEscaping(t *testing.T) {
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s -c --strict: %v\n%s", bin, err, out)
+	} else {
+		t.Logf("%s: %s", bin, out)
 	}
 }
 
-// gnuSha256sum returns a GNU coreutils sha256sum (the macOS /sbin one does not
-// understand the escaped format), or "".
-func gnuSha256sum() string {
+// coreutilsSha256sum returns a GNU or uutils coreutils sha256sum (the macOS
+// /sbin one lacks -c --strict), or "".
+func coreutilsSha256sum(t *testing.T) string {
 	for _, n := range []string{"gsha256sum", "sha256sum"} {
 		bin, err := exec.LookPath(n)
 		if err != nil {
 			continue
 		}
 		out, err := exec.Command(bin, "--version").CombinedOutput() //nolint:gosec // G204: binary from LookPath
-		if err == nil && strings.Contains(string(out), "GNU coreutils") {
+		if err == nil && (strings.Contains(string(out), "GNU coreutils") || strings.Contains(string(out), "uutils coreutils")) {
+			t.Logf("using %s: %s", bin, strings.TrimSpace(string(out)))
 			return bin
 		}
 	}
