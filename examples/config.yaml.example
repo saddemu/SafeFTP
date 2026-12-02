@@ -63,7 +63,11 @@ hash:
   max_mb_per_s: 200
   busy_mb_per_s: 25
 
-# Optional signing of checksum manifests.
+# Optional signing of checksum manifests (SHA256SUMS.minisig).
+# key_file: unencrypted minisign secret key (minisign -G -W), e.g. the Docker
+#   secret /run/secrets/minisign.key. It must exist and be readable at startup.
+# public_key: the matching public key, shown in the page footer; it must match
+#   key_file. When only key_file is set, the public key is derived and logged.
 signing:
   key_file: ""
   public_key: ""
