@@ -30,7 +30,8 @@
 </main>
 <footer class="site">
 <p>{{.L.T "footer.resume"}}</p>
-<p>{{.L.T "footer.verify"}}</p>
-</footer>
+<p>{{footerVerify .L .SumsHref}}</p>
+{{if .PubKey}}<p>{{.L.T "footer.pubkey"}} <code>{{.PubKey}}</code></p>
+{{end}}</footer>
 </body>
 </html>

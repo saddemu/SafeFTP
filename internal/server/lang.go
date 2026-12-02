@@ -34,12 +34,13 @@ func (s *server) chromeFor(lang i18n.Lang) web.Chrome {
 		L:        i18n.For(lang),
 		Loc:      s.loc,
 		TZ:       s.cfg.Timezone,
+		PubKey:   s.cfg.Signing.PublicKey,
 	}
 }
 
 // computeRenderKey digests every input, other than the directory itself
 // and the language, that changes a rendered page.
-func computeRenderKey(version string, siteName string, sections []string, baseURL, timezone, assetsDigest string) string {
+func computeRenderKey(version string, siteName string, sections []string, baseURL, timezone, assetsDigest, pubKey string, integrity bool) string {
 	h := sha256.New()
 	put := func(v string) {
 		_, _ = h.Write([]byte(v))
@@ -53,5 +54,9 @@ func computeRenderKey(version string, siteName string, sections []string, baseUR
 	put(baseURL)
 	put(timezone)
 	put(assetsDigest)
+	put(pubKey)
+	if integrity {
+		put("integrity")
+	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }

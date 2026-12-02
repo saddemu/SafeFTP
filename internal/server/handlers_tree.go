@@ -187,6 +187,7 @@ func (s *server) indexData(t resolve.Target, pg listing.Page, lang i18n.Lang) we
 	c.Sections = s.res.Sections()
 	c.Active = t.Section
 	c.Title = humanTitle(names[:len(segs)])
+	c.SumsHref = s.sumsHref(t)
 	d := web.IndexData{
 		Chrome:  c,
 		Crumbs:  crumbs,

@@ -44,6 +44,21 @@ func renderErrorPages(rd *web.Renderer, c web.Chrome) (map[int]genericPage, erro
 	return pages, nil
 }
 
+// renderSumsPage renders the 503 shown while SHA256SUMS is incomplete: the
+// generic 503 page plus the fixed "being computed" sentence.
+func renderSumsPage(rd *web.Renderer, c web.Chrome) (genericPage, error) {
+	var b bytes.Buffer
+	d := web.ErrorData{Chrome: c, Status: http.StatusServiceUnavailable, Message: c.L.T("sums.progress")}
+	if err := rd.Error(&b, d); err != nil {
+		return genericPage{}, fmt.Errorf("render sums page: %w", err)
+	}
+	p := genericPage{identity: b.Bytes()}
+	if len(p.identity) >= gzipMin {
+		p.gz = compressGzip(p.identity)
+	}
+	return p, nil
+}
+
 // writeError sends the generic page for status in the language negotiated
 // from the request; see writeErrorLang.
 func (s *server) writeError(w http.ResponseWriter, r *http.Request, status int, kv ...string) {
@@ -56,6 +71,16 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, status int, 
 // headers and the extra key/value pairs (empty values skipped) are set. A
 // status without a generic page gets an empty body.
 func (s *server) writeErrorLang(w http.ResponseWriter, r *http.Request, lang i18n.Lang, status int, kv ...string) {
+	page, ok := s.pages[lang][status]
+	if !ok {
+		page = genericPage{}
+	}
+	s.writePage(w, r, status, page, kv...)
+}
+
+// writePage is writeErrorLang with the page given; an empty page sends an
+// empty body.
+func (s *server) writePage(w http.ResponseWriter, r *http.Request, status int, page genericPage, kv ...string) {
 	h := w.Header()
 	clear(h)
 	s.setSecurityHeaders(h)
@@ -64,9 +89,8 @@ func (s *server) writeErrorLang(w http.ResponseWriter, r *http.Request, lang i18
 			h.Set(kv[i], kv[i+1])
 		}
 	}
-	page, ok := s.pages[lang][status]
 	h.Set("Cache-Control", "no-store")
-	if ok {
+	if page.identity != nil {
 		s.vary(h)
 		var gz []byte
 		if page.gz != nil && acceptsGzip(r) {

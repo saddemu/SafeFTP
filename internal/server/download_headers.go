@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"strconv"
 	"strings"
+
+	"github.com/saddemu/safeftp/internal/fsid"
 )
 
 // maxRangeHeaderLen caps the Range header we are willing to parse.
@@ -196,10 +198,10 @@ func parseDigits(s string) (int64, bool) {
 
 // StrongETag returns a strong validator that stays stable for a file's
 // lifetime: base64url(sha256(dev|ino|size|mtime_ns))[:22] in quotes. The
-// device and inode come from platform stat data where available (see
-// etag_unix.go); otherwise only size and mtime are used (etag_other.go).
+// stat identity comes from fsid (size and mtime only where the platform has
+// no device/inode).
 func StrongETag(fi fs.FileInfo) string {
-	dev, ino := devIno(fi)
+	id := fsid.Of(fi)
 	// Wraparound of negative values is harmless: only a fixed encoding is needed.
-	return etagFor(dev, ino, uint64(fi.Size()), uint64(fi.ModTime().UnixNano())) //nolint:gosec // fixed encoding only
+	return etagFor(id.Dev, id.Ino, uint64(id.Size), uint64(id.MtimeNS)) //nolint:gosec // fixed encoding only
 }

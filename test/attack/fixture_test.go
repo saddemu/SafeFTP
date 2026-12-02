@@ -26,6 +26,7 @@ import (
 
 	"github.com/saddemu/safeftp/internal/config"
 	"github.com/saddemu/safeftp/internal/i18n"
+	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/scanner"
 	"github.com/saddemu/safeftp/internal/server"
@@ -180,9 +181,10 @@ type instanceOpts struct {
 }
 
 type instance struct {
-	fx    *fixture
-	addr  string
-	pages map[i18n.Lang]map[int][]byte // generic error pages, rendered independently
+	fx     *fixture
+	addr   string
+	hasher *integrity.Hasher
+	pages  map[i18n.Lang]map[int][]byte // generic error pages, rendered independently
 }
 
 // start builds config, resolver and handler and serves them on a loopback
@@ -229,11 +231,19 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 	}
 	// The index comes from a real scan of the fixture, so search rows see
 	// exactly what the scanner's eligibility rules let through.
-	sc := scanner.New(res, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cache, err := integrity.OpenCache(t.TempDir(), quiet)
+	if err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	hasher := integrity.NewHasher(res, cache, integrity.HasherOptions{Wall: func() time.Time { return time.Now().Add(24 * time.Hour) }}, quiet)
+	sc := scanner.New(res, time.Hour, quiet, scanner.Options{Hasher: hasher, Cache: cache})
 	if _, err := sc.ScanOnce(context.Background()); err != nil {
 		t.Fatalf("scan: %v", err)
 	}
 	h, err := server.New(server.Options{
+		Cache:    cache,
+		Hasher:   hasher,
 		Search:   sc.Current,
 		Config:   cfg,
 		Resolver: res,
@@ -261,6 +271,9 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 			t.Errorf("serve: %v", err)
 		}
+		sctx, scancel := context.WithTimeout(context.Background(), defaultTimeout)
+		defer scancel()
+		_ = hasher.Stop(sctx)
 		_ = res.Close()
 	})
 
@@ -283,7 +296,7 @@ func (fx *fixture) start(t *testing.T, o instanceOpts) *instance {
 			pages[lang][status] = b.Bytes()
 		}
 	}
-	return &instance{fx: fx, addr: ln.Addr().String(), pages: pages}
+	return &instance{fx: fx, addr: ln.Addr().String(), pages: pages, hasher: hasher}
 }
 
 // request is one hand-written HTTP/1.x request.
@@ -405,6 +418,7 @@ type row struct {
 	// (400, 414, 431, 501): those carry no security headers.
 	preHandler bool
 	fast       bool     // the response must arrive within 1 s (FIFO, devices)
+	hashed     bool     // wait until the hasher has drained before sending
 	needs      string   // fixture entry that must exist, else the row is skipped
 	forbid     []string // extra strings that must not appear in the response
 	check      func(t *testing.T, r response, follow bool)
@@ -414,7 +428,14 @@ type row struct {
 // instance. The peer (127.0.0.1) is not a trusted proxy here.
 func runTable(t *testing.T, rows []row) {
 	t.Helper()
+	runTableFx(t, func(*fixture) []row { return rows })
+}
+
+// runTableFx is runTable for rows whose checks need the fixture.
+func runTableFx(t *testing.T, mk func(*fixture) []row) {
+	t.Helper()
 	fx := newFixture(t)
+	rows := mk(fx)
 	for _, mode := range []struct {
 		name   string
 		follow bool
@@ -424,6 +445,9 @@ func runTable(t *testing.T, rows []row) {
 			t.Run(mode.name+"/"+rw.name, func(t *testing.T) {
 				if rw.needs != "" && !fx.has[rw.needs] {
 					t.Skipf("fixture entry %q could not be created on this filesystem", rw.needs)
+				}
+				if rw.hashed {
+					in.waitHashed(t)
 				}
 				timeout := defaultTimeout
 				if rw.fast {
@@ -718,5 +742,15 @@ func runSlotCase(t *testing.T, in *instance, c spoofCase) {
 		if got := r.header.Get("Retry-After"); got != "1" {
 			t.Errorf("Retry-After = %q, want 1", got)
 		}
+	}
+}
+
+// waitHashed blocks until the background hasher has drained its queue.
+func (in *instance) waitHashed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-in.hasher.Idle():
+	case <-time.After(60 * time.Second):
+		t.Fatal("hasher did not go idle")
 	}
 }

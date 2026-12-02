@@ -43,7 +43,7 @@ func TestKeyParity(t *testing.T) {
 			t.Errorf("key %q missing in en", k)
 		}
 	}
-	if len(en) != 51 {
+	if len(en) != 53 {
 		t.Errorf("unexpected key count %d", len(en))
 	}
 }

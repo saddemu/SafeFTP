@@ -1,0 +1,111 @@
+package config
+
+import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/saddemu/safeftp/internal/minisign"
+)
+
+const (
+	testKeyPath = "../minisign/testdata/test.key"
+	testPubPath = "../minisign/testdata/test.pub"
+	// manualPubKey is the public key of the minisign manual's example.
+	manualPubKey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+)
+
+func readTestPub(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(testPubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := minisign.ParsePublicKey(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub.String()
+}
+
+func TestSigningConfig(t *testing.T) {
+	pub := readTestPub(t)
+	keyBytes, err := os.ReadFile(testKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretLine := strings.Split(string(keyBytes), "\n")[1]
+	dir := t.TempDir()
+	// An encrypted key: scrypt marker "EdSc" at the start of the key blob.
+	blob := append([]byte("EdSc"), make([]byte, 100)...)
+	encrypted := filepath.Join(dir, "enc.key")
+	if err := os.WriteFile(encrypted, []byte("untrusted comment: encrypted\n"+base64.StdEncoding.EncodeToString(blob)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	garbage := filepath.Join(dir, "garbage.key")
+	if err := os.WriteFile(garbage, []byte("not a key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		s       Signing
+		wantErr string // substring; "" = success
+		signing bool   // a private key is expected
+		derived bool
+		wantPub string
+	}{
+		{name: "none"},
+		{name: "public only", s: Signing{PublicKey: pub}, wantPub: pub},
+		{name: "key only derives", s: Signing{KeyFile: testKeyPath}, signing: true, derived: true, wantPub: pub},
+		{name: "key and matching public", s: Signing{KeyFile: testKeyPath, PublicKey: pub}, signing: true, wantPub: pub},
+		{name: "missing key file", s: Signing{KeyFile: filepath.Join(dir, "absent.key")}, wantErr: "signing.key_file"},
+		{name: "encrypted key", s: Signing{KeyFile: encrypted}, wantErr: "minisign -G -W"},
+		{name: "garbage key", s: Signing{KeyFile: garbage}, wantErr: "signing.key_file"},
+		{name: "mismatch", s: Signing{KeyFile: testKeyPath, PublicKey: manualPubKey}, wantErr: "signing.public_key does not match signing.key_file"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sk, err := CheckSigning(&Config{Signing: tc.s})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), secretLine) || strings.Contains(err.Error(), dir) {
+					t.Fatalf("error leaks key bytes or path: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPub == "" {
+				if sk != nil {
+					t.Fatalf("unexpected result %+v", sk)
+				}
+				return
+			}
+			if sk == nil || sk.Public.String() != tc.wantPub || sk.Derived != tc.derived || (sk.Private != nil) != tc.signing {
+				t.Fatalf("got %+v, want pub=%s derived=%v signing=%v", sk, tc.wantPub, tc.derived, tc.signing)
+			}
+		})
+	}
+}
+
+func TestValidateSigningPublicKey(t *testing.T) {
+	c := validConfig()
+	c.Signing.PublicKey = "not a key"
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "signing.public_key") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "not a key") {
+		t.Fatal("error echoes the value")
+	}
+	c.Signing.PublicKey = manualPubKey
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

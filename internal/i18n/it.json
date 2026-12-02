@@ -49,5 +49,7 @@
   "search.long": "Usa al massimo 100 caratteri.",
   "search.invalid": "Questa ricerca non è valida.",
   "search.building": "L'indice di ricerca è in costruzione. Riprova tra poco.",
-  "search.truncated": "Mostro i primi {0} risultati. Affina la ricerca."
+  "search.truncated": "Mostro i primi {0} risultati. Affina la ricerca.",
+  "footer.pubkey": "chiave pubblica minisign:",
+  "sums.progress": "Calcolo dei checksum in corso. Riprova tra poco."
 }

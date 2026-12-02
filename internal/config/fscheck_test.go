@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -61,6 +62,54 @@ func TestCheckFilesystem(t *testing.T) {
 		w, err := CheckFilesystem(fsConfig(d))
 		if err != nil || len(w) != 0 {
 			t.Fatalf("warnings = %v, err = %v", w, err)
+		}
+	})
+}
+
+func TestCacheDirWritable(t *testing.T) {
+	t.Run("missing is created 0700", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "a", "cache")
+		c := validConfig()
+		c.CacheDir = d
+		if err := CheckCacheDir(c); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(d)
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("not created: %v", err)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
+			t.Errorf("mode = %v", fi.Mode().Perm())
+		}
+		if ents, _ := os.ReadDir(d); len(ents) != 0 {
+			t.Errorf("probe file left behind: %d entries", len(ents))
+		}
+	})
+	t.Run("read-only", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("permission bits not enforced")
+		}
+		d := filepath.Join(t.TempDir(), "ro")
+		if err := os.Mkdir(d, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		c := validConfig()
+		c.CacheDir = d
+		err := CheckCacheDir(c)
+		if err == nil || !strings.Contains(err.Error(), "cache_dir") || strings.Contains(err.Error(), d) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("file instead of dir", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := validConfig()
+		c.CacheDir = p
+		err := CheckCacheDir(c)
+		if err == nil || !strings.Contains(err.Error(), "cache_dir") || strings.Contains(err.Error(), p) {
+			t.Fatalf("err = %v", err)
 		}
 	})
 }

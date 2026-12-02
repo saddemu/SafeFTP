@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -406,4 +407,48 @@ func TestDownloadTotalSlots(t *testing.T) {
 	checkErrorResponse(t, "total cap", rec, 429)
 	close(bw.release)
 	<-done
+}
+
+// Every 416 from the download path carries Content-Range: bytes */size,
+// including the specs Go's ServeContent rejects itself.
+func Test416HasContentRange(t *testing.T) {
+	f := newFixture(t)
+	for _, rng := range []string{"bytes=999999-", "bytes=5-2", "bytes=100000-", "bytes=-0"} {
+		rec := f.do("GET", "/iso/linux/big.bin", "Range", rng)
+		checkErrorResponse(t, rng, rec, 416)
+		if got := rec.Header().Get("Content-Range"); got != "bytes */100000" {
+			t.Errorf("%s: Content-Range %q", rng, got)
+		}
+	}
+}
+
+// cancelWriter cancels the request context on the first body write, as a
+// client disconnect would.
+type cancelWriter struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelWriter) Write(p []byte) (int, error) {
+	c.once.Do(c.cancel)
+	return c.ResponseRecorder.Write(p)
+}
+
+// Downloads never depend on r.Context(): cancelling it mid-response does
+// not truncate the body.
+func TestDownloadIgnoresRequestContext(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cw := &cancelWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	r := httptest.NewRequest("GET", "/iso/linux/big.bin", nil).WithContext(ctx)
+	r.RemoteAddr = testIP + ":1"
+	f.h.ServeHTTP(cw, r)
+	if ctx.Err() == nil {
+		t.Fatal("context was not cancelled")
+	}
+	if cw.Code != 200 || !bytes.Equal(cw.Body.Bytes(), bigData) {
+		t.Fatalf("status %d, %d bytes", cw.Code, cw.Body.Len())
+	}
 }

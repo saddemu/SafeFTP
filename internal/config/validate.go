@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/saddemu/safeftp/internal/minisign"
 )
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -65,6 +67,12 @@ func (c *Config) Validate() error {
 	for _, cidr := range c.TrustedProxies {
 		if _, err := netip.ParsePrefix(cidr); err != nil {
 			add("invalid trusted_proxies entry %q", cidr)
+		}
+	}
+
+	if c.Signing.PublicKey != "" {
+		if _, err := minisign.ParsePublicKey(c.Signing.PublicKey); err != nil {
+			add("signing.public_key is not a valid minisign public key")
 		}
 	}
 

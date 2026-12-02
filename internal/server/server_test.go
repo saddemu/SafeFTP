@@ -84,6 +84,13 @@ func writeFile(t *testing.T, p string, data []byte) {
 // runs on the config before the server is built.
 func newFixture(t *testing.T, mut ...func(*config.Config)) *fixture {
 	t.Helper()
+	return newFixtureWith(t, nil, mut...)
+}
+
+// newFixtureWith is newFixture with a hook that completes the server
+// Options (for example the integrity wiring) once the resolver exists.
+func newFixtureWith(t *testing.T, opt func(*Options), mut ...func(*config.Config)) *fixture {
+	t.Helper()
 	root := t.TempDir()
 	linux := filepath.Join(root, "linux")
 	files := map[string][]byte{
@@ -144,7 +151,11 @@ sections:
 	t.Cleanup(func() { _ = res.Close() })
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	s, err := newServer(Options{Config: cfg, Resolver: res, Logger: logger, Version: testVersion, Assets: testAssets(t)})
+	so := Options{Config: cfg, Resolver: res, Logger: logger, Version: testVersion, Assets: testAssets(t)}
+	if opt != nil {
+		opt(&so)
+	}
+	s, err := newServer(so)
 	if err != nil {
 		t.Fatal(err)
 	}
