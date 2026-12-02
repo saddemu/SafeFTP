@@ -14,6 +14,7 @@ import (
 
 	"github.com/saddemu/safeftp/internal/config"
 	"github.com/saddemu/safeftp/internal/resolve"
+	"github.com/saddemu/safeftp/internal/scanner"
 	"github.com/saddemu/safeftp/internal/server"
 	"github.com/saddemu/safeftp/internal/web"
 	webdist "github.com/saddemu/safeftp/web"
@@ -83,7 +84,11 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		logger.Error("loading assets", "err", err)
 		return fail(errors.New("assets not built: run make web"))
 	}
-	h, err := server.New(server.Options{Config: cfg, Resolver: res, Logger: logger, Version: version, Assets: assets})
+	sc := scanner.New(res, cfg.RescanInterval, logger)
+	h, err := server.New(server.Options{
+		Config: cfg, Resolver: res, Logger: logger, Version: version, Assets: assets,
+		Search: sc.Current,
+	})
 	if err != nil {
 		return fail(err)
 	}
@@ -114,6 +119,20 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		"follow_symlinks", cfg.FollowSymlinks,
 		"hsts", cfg.HSTS,
 	)
+
+	// Shutdown order (R2): defers run LIFO, so this one stops the scanner
+	// and waits for Run to return before the deferred res.Close above
+	// closes the roots it walks.
+	scanCtx, stopScan := context.WithCancel(ctx)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		sc.Run(scanCtx)
+	}()
+	defer func() {
+		stopScan()
+		<-scanDone
+	}()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
