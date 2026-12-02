@@ -53,7 +53,7 @@ priorities are, in order:
 
 | Quantity | Design target |
 |---|---|
-| Total files across all sources | up to ~1,000 |
+| Total files across all sources | ~1,000 (design point; the hard cap is 200,000, see §3.7 and the threat model) |
 | Largest single file | 50 GB |
 | Typical bulk transfer by one client | up to ~100 GB (a folder of ISOs) |
 
@@ -66,7 +66,7 @@ millisecond-range directory walk, and directory streaming or on-disk indexes are
 |---|---|---|
 | **A. Single Go binary.** HTTP server plus background goroutines for rescan and hashing; small internal packages. | One process, one image, stdlib-only core. The serving process holds a writable cache volume. | **Chosen.** |
 | B. Server and a separate indexer container. | Server could run with zero writable volumes; costs two processes, IPC through files, and a more complex compose. | Rejected for v1; revisit if the cache volume becomes a concern. |
-| C. SQLite (FTS5) for index and hashes. | Rich queries; needs CGO or the pure-Go modernc port (a very large dependency). | Rejected: violates `CGO_ENABLED=0` and stdlib-first for 1,000 files. |
+| C. SQLite (FTS5) for index and hashes. | Rich queries; needs CGO or the pure-Go modernc port (a very large dependency). | Rejected: violates `CGO_ENABLED=0` and stdlib-first for a design point of ~1,000 files. |
 
 ## 3. Architecture
 
@@ -102,9 +102,11 @@ millisecond-range directory walk, and directory streaming or on-disk indexes are
 ### 3.1 Process model and idle behaviour
 
 - Exactly **one periodic timer**: the scanner (default `rescan_interval: 10m`). Each tick
-  walks all roots (about 1,000 `lstat` calls), swaps the search index, and enqueues files whose
-  `(dev, ino, size, mtime)` changed. With nothing changed, a tick costs microseconds of
-  CPU and no data reads.
+  walks all roots (the first scan runs asynchronously at startup, and search answers
+  "being built" until it ends), swaps the search index, and enqueues files whose
+  `(dev, ino, size, mtime)` changed. With nothing changed a tick reads no file data, but it
+  still re-walks and re-folds every path: about 1 ms of CPU at 1,000 files, and about
+  0.8 s of CPU plus transient garbage at the 200,000-file cap.
 - The hasher runs **only when its queue is non-empty**: one worker by default, throughput
   capped (`hash.max_mb_per_s`, default 200), and while downloads are in flight it
   drops to `hash.busy_mb_per_s` (default 25). Clients get priority on the disk, but the
@@ -125,8 +127,8 @@ millisecond-range directory walk, and directory streaming or on-disk indexes are
 | `/<section>/<source>/<rel>/` | Directory listing (trailing slash required) |
 | `/<section>/<source>/<rel>` | File download |
 | `/-/static/<name>.<hash>.<ext>` | Embedded assets |
-| `/-/search?q=&page=` | Search results (HTML) |
-| `/-/api/search?q=` | Search results (JSON, for live search) |
+| `/-/search?q=` | Search results (HTML; no pagination) |
+| `/-/api/search?q=` | Search results (JSON, for live search; no pagination) |
 | `/-/sums/<section>/<source>/<rel>/SHA256SUMS` | Checksums of the files directly in that directory |
 | `/-/sums/<section>/<source>/<rel>/SHA256SUMS.minisig` | Signature, when a key is configured |
 | `/-/healthz` | Liveness, `200 ok`, no details |
@@ -226,8 +228,7 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
   precedes the header. The table wrapper is a `<section>` labelled by the `<h1>` (a region
   landmark that is keyboard-scrollable). "Copied" is announced through one page-level
   `role=status` region; the visual tooltip is `aria-hidden`.
-- The search form targets `/-/search`, which answers 404 until M4. The `SHA256SUMS` footer
-  text has no link until M5.
+- The search form targets `/-/search`. The `SHA256SUMS` footer text has no link until M5.
 - Copy-link uses `base_url` + escaped path. URLs never depend on the `Host` header.
 - Dates: `<time datetime="RFC3339">` plus an absolute string `<day> <mon> <year> HH:MM`
   (month name localized), formatted server-side in `timezone` (default `UTC`; `time/tzdata`
@@ -258,8 +259,15 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
   - `shortcuts.ts`: `/` focuses search unless focus is in a field.
   - `copy-link.ts`: Clipboard API with feature detection. On failure it reveals a
     pre-selected read-only input with the URL. Icon morph and "copied" tooltip last 1.5 s.
-  - `live-search.ts` (M4): 150 ms debounce, `AbortController`, JSON results rendered with
-    `createElement`/`textContent` only.
+  - `live-search.ts` (M4): 150 ms debounce after the last key; each request aborts the
+    previous one (`AbortController`, aborts are silent) and only the response matching the
+    current input is rendered. Results are prepended to `<main>` and the listing is hidden;
+    the listing returns when the input has fewer than 2 runes, is empty, or on Escape. Enter
+    submits the form to the HTML page. A result `href` is used only if it is a same-origin
+    absolute path. A fade and translate stagger (at most 120 ms in total) runs only under
+    `prefers-reduced-motion: no-preference`. The result count is announced through the
+    page-level `role=status` region. Everything is built with `createElement`,
+    `textContent` and `setAttribute`.
 - **Trusted Types:** CSP adds `require-trusted-types-for 'script'; trusted-types 'none'`.
   No code needs a sink, so no policy exists. Chromium and Safari ≥ 26 enforce it;
   older WebKit ignores the directive harmlessly. Verified by Playwright on both engines.
@@ -272,29 +280,50 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
 - Motion: only `transform`/`opacity`, 120–200 ms ease-out; `@view-transition { navigation: auto; }`;
   everything gated by `@media (prefers-reduced-motion: no-preference)`.
 
-### 3.7 Search (`internal/search`)
+### 3.7 Search (`internal/search`, `internal/scanner`)
 
-Tests are written first; fuzz the query parser; coverage ≥ 90%.
+Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuery`,
+`FuzzFold`); `make test` enforces coverage ≥ 90% on `internal/search`.
 
 - **Index:** an immutable slice of `{section, source, relpath, name, size, mtime, folded}`,
   swapped atomically by the scanner. Only served-eligible files are indexed (same
-  filters as listings).
+  eligibility as listings: regular, non-hidden files; a file the server cannot read is still
+  listed and found, and its download returns 404, see R13).
+- **Scanner:** one ticker (`rescan_interval`); the first scan runs asynchronously at start.
+  Symlinks are never descended; a symlink is indexed only when `follow_symlinks` is on and
+  its target is a regular file inside the root, so cycles are impossible. The context is
+  checked every 256 entries. A scan stops at **200,000 files** and logs one warning per
+  rescan. Sections fill in config order, so when the cap is hit later sections may be
+  unsearchable. A failed or cancelled scan keeps the previous index. Shutdown stops the
+  scanner before the roots are closed; a syscall hung on a stalled mount makes that wait
+  unbounded (R11 family).
 - **Folding:** per rune: NFD (`golang.org/x/text/unicode/norm`) → drop `Mn` marks →
-  `cases.Fold`. An offset table maps folded runes back to original runes, so highlight
-  spans are exact on the original name.
+  case fold (`cases.Fold`), with an ASCII fast path. An offset table maps folded runes back to
+  original runes, so highlight spans are exact on the original name.
 - **Query:**
-  - trimmed;
-  - 2–100 runes, otherwise an empty result with a message, never an error code;
-  - control characters rejected;
-  - split on whitespace into at most 8 tokens;
+  - trimmed; invalid UTF-8 or control characters are rejected;
+  - 2–100 runes, otherwise an empty result with a localized message, never an error code;
+  - split on whitespace into at most 8 tokens (extra words are ignored);
   - no regex or glob semantics. Every character is literal.
 - **Match:** every token is a substring of the folded relpath (AND). Results are capped
-  at 200, ordered by (section order, name match before path match, path), and grouped by section.
-- **Highlight:** the template receives `[]Segment{Text string; Hit bool}` and wraps
-  hits in `<mark>`. No HTML is produced in Go code.
-- **JSON:** `{"q":…, "total":…, "truncated":bool, "groups":[{"section":…, "items":[{"name":…, "path":…, "href":…, "size":…, "mtime":…, "segments":[…]}]}]}`.
-  Content type `application/json`, the same security headers, and
-  `Cache-Control: no-store`.
+  at 200 (`truncated` is set when more matched), ordered by (section order, name match before
+  path match, path, source), and grouped by section.
+- **Highlight:** the template receives `[]Segment{Text string; Hit bool}` computed on the
+  original runes and wraps hits in `<mark>`. No HTML is produced in Go code.
+- **HTML page** (`/-/search`): `Cache-Control: no-store`, `Vary` as for other HTML, gzip from
+  1 KiB, behind the HTML rate limiter. GET and HEAD only.
+- **JSON** (`/-/api/search`):
+  `{"q":…, "total":…, "truncated":bool, "groups":[{"section":…, "items":[{"name":…, "path":…, "href":…, "size":…, "mtime":…, "segments":[{"text":…, "hit":bool}]}]}], "ready":bool, "message":…}`.
+  `application/json`, the same security headers, `Cache-Control: no-store`, gzip when
+  accepted. `ready` is false while the first scan runs, and `message` carries the localized
+  reason when there are no results to show. `path` is the display form `/section/source/rel`;
+  `href` is the path-escaped absolute path (no `base_url`); `mtime` is RFC 3339 in the
+  configured `timezone`.
+- **No pagination:** the `page` parameter is ignored on search. Hostile queries (control
+  characters, over-long, invalid UTF-8) always give 200 with a message.
+- **Logging:** the query text is logged only with `log.queries: true` (at most 100 runes, on
+  search routes only). The HTML `<title>` copy of the query has bidi controls stripped.
+- With `Options.Search` unset the endpoints answer as "not ready", never panic.
 
 ### 3.8 HTTP hardening (`internal/server`)
 

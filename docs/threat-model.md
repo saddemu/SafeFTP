@@ -41,7 +41,7 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | ID | Surface | Input |
 |---|---|---|
 | S1 | URL path | Raw path bytes, percent-encoding, Unicode |
-| S2 | Query string | `q`, `page` |
+| S2 | Query string | `q` (search); `page` (listings) |
 | S3 | Request headers | `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, `Range`, `If-Range`, `If-None-Match`, `Accept-Language`, `Accept-Encoding`, header size |
 | S4 | HTTP method and body | Non-GET/HEAD methods, request bodies |
 | S5 | Filesystem content | File names, symlinks, special files, file changes during a transfer |
@@ -89,7 +89,7 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 | Oversized headers, slow headers (Slowloris) | `MaxHeaderBytes 16 KiB`, `ReadHeaderTimeout 10s`, `ReadTimeout 30s` |
 | Pipelined request smuggled behind a refused request body | 405 for any request with a body sets `Connection: close`, so leftover bytes are never parsed as a request |
 | Range parser divergence between our guard and `ServeContent` | The guard mirrors Go's `parseRange` (comma count, unparseable multi-spec, zero suffix, `+`, CR/LF); differential fuzz target |
-| Huge search `q` parameter | Truncated or rejected (`q` limited to 100 runes and 8 tokens) |
+| Hostile search `q` (S2) | Invalid UTF-8, control characters, fewer than 2 or more than 100 runes are answered with 200 and a localized message, never an error status. At most 8 tokens are used. Matching is literal: no regex, glob or `%`/`_` semantics. Repeated `q` or bad percent-encoding is an invalid query (same 200 and message); `page` is ignored. |
 | Hostile or huge `Accept-Language` | Truncated to 256 bytes and passed only to the `x/text/language` matcher, which selects `en` or `it`; the value is never echoed, logged or used in a path. Garbage, `*`, `q=0` and over-long headers fall back to English. |
 | Hostile `Accept-Encoding` | Parsed with strict RFC 9110 qvalues; an encoding the client refused is never sent. Only HTML (gzip, from 1 KiB) and `/-/static/` assets are ever compressed; downloads never are, with any header. |
 | Probing `/-/static/` | Lookup is by exact name in the in-memory manifest built at startup: no filesystem access, no traversal, no listing. `Range` is ignored. Misses are the generic 404 and are rate-limited. |
@@ -100,10 +100,12 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 
 | Threat | Mitigation | Residual |
 |---|---|---|
-| Request floods on HTML, search and sums | Per-IP token bucket, handler context deadline (`handler_timeout`, checked cooperatively; a `ReadDir` blocked on a hung filesystem is not interrupted, see R11), small in-memory index | Distributed floods: nginx `limit_req`/`limit_conn` or a CDN (R2); hung mounts (R11) |
+| Request floods on HTML, search and sums | Per-IP token bucket, handler context deadline (`handler_timeout`, checked cooperatively; a `ReadDir` blocked on a hung filesystem is not interrupted, see R11), bounded in-memory index | Distributed floods: nginx `limit_req`/`limit_conn` or a CDN (R2); hung mounts (R11) |
 | Connection exhaustion with many downloads | `downloads_per_ip` (16) and `downloads_total` (128), 429 + `Retry-After` | — |
 | Slow-read clients holding download slots | Slot caps bound the damage. nginx `send_timeout` drops stalled clients, which releases the upstream connection. TCP keepalive. | No per-connection progress watchdog, because wrapping the file would disable `sendfile` (R3) |
-| Search CPU | 1,000-entry index; substring match is O(n·tokens); 200-result cap | — |
+| Search CPU | Query cost is bounded by the index size times at most 8 tokens (substring match, O(n·tokens)), 100-rune queries, the 200-result cap, and the HTML limiter. The index is immutable and shared, so there is no lock. | Large indexes cost more per query; the scan cap bounds it |
+| Index memory and scan time | The scanner indexes at most 200,000 files and logs one warning when it stops there; the index is replaced atomically only by a completed scan, so a failed or cancelled scan keeps the previous index. The context is checked every 256 entries and the scanner is stopped before the roots close. Measured retained heap is about 384 bytes per file including the path strings (~95-rune paths; the offset table is stored only for paths whose fold changes length), so about 77 MB at the 200,000-file cap. The old and new index coexist during a rescan (about 2x, roughly 150 MB), so set container memory limits accordingly; a full library also costs about 0.8 s of CPU per rescan. | A syscall hung on a stalled mount blocks the scanner and shutdown (R11 family) |
+| Symlink cycles through search | Symlinked directories are never descended, so cycles and out-of-root walks are impossible. A symlink is indexed only with `follow_symlinks: true` and only when its target is a regular file inside the root. | R12 |
 | Hasher starving clients of disk | One worker, throughput cap, reduced further while downloads are in flight | — |
 | IPv6 address rotation within a /64 to dodge per-IP limits | Limiter keys IPv6 clients by /64 | — |
 | Eviction-scan CPU under a flood of new keys | A full scan that frees nothing backs off for 1 s (new keys are denied without scanning meanwhile); a scan that frees entries does not back off | — |
@@ -125,7 +127,7 @@ optional minisign signature, and has no accounts, uploads or admin interface.
 |---|---|
 | minisign key in the repo or image | Docker secret only; `.gitignore` / `.dockerignore` exclude `*.key`, `secrets/`, `.env`; gitleaks pre-commit and in CI over full history |
 | Operator data in examples, screenshots or docs | Only `files.example.com`, `/srv/...`, `/mnt/data/...`; `*.example` configs; fictitious screenshot; gitleaks custom rules for local paths |
-| IP addresses in logs | Optional /24 and /48 anonymisation; search queries not logged by default |
+| IP addresses in logs | Optional /24 and /48 anonymisation; search queries are logged by safeftp only with `log.queries: true` (off by default; at most 100 runes, search routes only); this does not cover the reverse proxy (R14) |
 
 ### 5.7 Supply chain (T6 → A9)
 
@@ -159,7 +161,10 @@ Restricting egress is left to the operator (R5).
 | R8 | Folded hidden matching is not sound for negated classes / `?` with length-changing folds | Mitigated: `resolve.New` rejects such patterns |
 | R9 | `net/http`'s own 400/431/501/505 responses lack our security headers | Fixed bodies, no reflection of input; accept |
 | R10 | Rate-limiter table saturation: the HTML limiter holds at most 65,536 keys (IPv6 keyed by /64). An attacker controlling an IPv6 /48 (65,536 /64s) who sends one request per /64 every < 10 minutes (~110 rps) keeps every entry fresh; new visitors then get 429 on listings and 404s until entries age out (known download URLs keep working). | Rate-limit at the edge: nginx `limit_req` keyed per /48 for IPv6 (a `map` on `$binary_remote_addr` prefix or `$remote_addr` regex), or a CDN. A shared overflow bucket or coarser keys are a candidate for M7 after benchmarks. |
-| R11 | Hung filesystem during listing: with `http.TimeoutHandler` removed, a blocking `ReadDir` on a stalled mount (for example NFS under `/mnt/data`) is not interrupted by `handler_timeout`; the client connection is held past the deadline instead of being answered with 503. | Set nginx `proxy_read_timeout` and `proxy_connect_timeout` at the edge so stalled upstream requests are dropped, and keep mounts healthy (monitoring, `soft`/`timeo` NFS options). |
+| R11 | Hung filesystem during listing or scanning: with `http.TimeoutHandler` removed, a blocking `ReadDir` on a stalled mount (for example NFS under `/mnt/data`) is not interrupted by `handler_timeout`; the client connection is held past the deadline instead of being answered with 503. The same applies to the scanner: a hung syscall makes its scan (and graceful shutdown, which waits for it) wait without bound; the previous index stays in use. | Set nginx `proxy_read_timeout` and `proxy_connect_timeout` at the edge so stalled upstream requests are dropped, and keep mounts healthy (monitoring, `soft`/`timeo` NFS options). |
+| R12 | With `follow_symlinks: true`, a link whose *target* lies inside a hidden directory is listed, downloadable and, since M4, searchable: hiddenness is checked on the link name, not on the target path. Same family as R7 and unchanged since M2. | Keep `follow_symlinks: false` (default), or do not create links into hidden directories; audit links. |
+| R13 | Unreadable files are listed and searchable (brief: readable-only): a mode-000 file appears in listings and search results; no content is exposed because its download returns the generic 404. | Planned for M5: use the hasher's open result to drop unreadable files from listing and search together. |
+| R14 | "Query logging off" covers safeftp only. nginx's default `combined` log format records `$request`, including `?q=` search terms. | Use a `log_format` that logs `$uri` instead of `$request`, or `access_log off` for `/-/search` and `/-/api/search`. The nginx example change itself is M6. |
 
 ## 7. Review checklist (final milestone)
 
