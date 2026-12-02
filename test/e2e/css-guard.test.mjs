@@ -5,7 +5,33 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const file = process.env.CSS_GUARD_FILE ?? "web/src/app.css";
-const css = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+
+// Removes /* ... */ comments but leaves quoted strings (which may contain
+// "/*") untouched.
+export function stripComments(text) {
+	let out = "";
+	let quote = "";
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (quote) {
+			out += ch;
+			if (ch === "\\" && i + 1 < text.length) out += text[++i];
+			else if (ch === quote) quote = "";
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+			out += ch;
+		} else if (ch === "/" && text[i + 1] === "*") {
+			const end = text.indexOf("*/", i + 2);
+			if (end < 0) break;
+			i = end + 1;
+		} else {
+			out += ch;
+		}
+	}
+	return out;
+}
+
+const css = stripComments(readFileSync(file, "utf8"));
 
 const GATE = /^@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)$/;
 
@@ -64,7 +90,7 @@ function scan(text) {
 
 const { decls, blocks } = scan(css);
 const gated = (chain) => chain.some((p) => GATE.test(p));
-const MOTION = /^(transition(-property)?|animation(-name)?)$/;
+const MOTION = /^(transition|animation)(-[a-z-]+)?$/;
 const ALLOWED = new Set(["opacity", "transform"]);
 
 test("transition/animation only inside prefers-reduced-motion: no-preference", () => {
@@ -92,7 +118,7 @@ test("transition/animation only inside prefers-reduced-motion: no-preference", (
 
 test("only opacity and transform are animated", () => {
 	for (const d of decls.filter((x) => MOTION.test(x.prop))) {
-		if (d.prop === "animation" || d.prop === "animation-name") continue;
+		if (d.prop !== "transition" && d.prop !== "transition-property") continue;
 		const props =
 			d.prop === "transition"
 				? splitTop(d.value).map((part) => part.trim().split(/\s+/)[0])
@@ -138,6 +164,55 @@ test("durations stay within 120-200ms ease-out", () => {
 			assert.match(part, /ease-out/);
 		}
 	}
+});
+
+const ms = (value) => {
+	const m = value.trim().match(/^(\d+(?:\.\d+)?)(ms|s)$/);
+	assert.ok(m, `not a time value: "${value}"`);
+	return Number(m[1]) * (m[2] === "s" ? 1000 : 1);
+};
+
+test("duration and timing longhands obey the same limits", () => {
+	const longhands = decls.filter((d) =>
+		/^(transition|animation)-(duration|timing-function)$/.test(d.prop),
+	);
+	for (const d of longhands) {
+		for (const part of splitTop(d.value)) {
+			if (d.prop.endsWith("duration")) {
+				const t = ms(part);
+				assert.ok(t >= 120 && t <= 200, `${d.prop} ${part} out of range`);
+			} else {
+				assert.equal(part.trim(), "ease-out", `${d.prop} must be ease-out`);
+			}
+		}
+	}
+});
+
+test("animation and transition delays stay in 0-120ms inside the gate", () => {
+	const delays = decls.filter((d) =>
+		/^(transition|animation)-delay$/.test(d.prop),
+	);
+	assert.ok(delays.length > 0, "expected the stagger delays");
+	for (const d of delays) {
+		assert.ok(gated(d.chain), `ungated ${d.prop}: ${d.value}`);
+		for (const part of splitTop(d.value)) {
+			const t = ms(part);
+			assert.ok(t >= 0 && t <= 120, `${d.prop} ${part} out of 0-120ms`);
+		}
+	}
+});
+
+test("comments are stripped without touching strings", () => {
+	assert.equal(stripComments("a /* x */ b"), "a  b");
+	assert.equal(
+		stripComments('a{content:"/* keep */"}/* x */'),
+		'a{content:"/* keep */"}',
+	);
+	assert.equal(
+		stripComments("a{content:'\\'/*k*/'}/**/"),
+		"a{content:'\\'/*k*/'}",
+	);
+	assert.equal(stripComments("a /* unterminated"), "a ");
 });
 
 const TOKENS = {
@@ -219,6 +294,21 @@ test("icon strokes keep 2px at 18px via non-scaling-stroke", () => {
 		(x) => x.chain[0] === "a.icon svg" && x.prop === "stroke-width",
 	);
 	assert.equal(sw?.value, "2px");
+	// No other rule may override the stroke width of anything inside a.icon.
+	for (const d of decls.filter((x) => x.prop === "stroke-width")) {
+		const selectors = (d.chain.at(-1) ?? "").split(",").map((x) => x.trim());
+		if (
+			selectors.some(
+				(x) => /^a\.icon\b.*\s/.test(x) || /a\.icon\s*[>+~]/.test(x),
+			)
+		) {
+			assert.equal(
+				d.value,
+				"2px",
+				`stroke-width ${d.value} in ${d.chain.join(" > ")}`,
+			);
+		}
+	}
 });
 
 test("every h1 uses the 22px/500 heading style (error pages too)", () => {

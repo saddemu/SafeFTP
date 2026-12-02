@@ -80,6 +80,42 @@ test.describe("granted", () => {
 		await expect(page.getByRole("status")).toHaveText("");
 	});
 
+	test("a repeated copy empties the live region before refilling it", async ({
+		page,
+		context,
+		browserName,
+	}) => {
+		if (browserName === "chromium") {
+			await context.grantPermissions(["clipboard-write"]);
+		}
+		await page.goto("/iso/linux/");
+		// Record every text the region takes: a screen reader only announces a
+		// change, so the same text twice needs an empty state in between.
+		await page.evaluate(() => {
+			const region = document.querySelector("body > div.vh[role=status]");
+			const w = window as unknown as { __texts: string[] };
+			w.__texts = [];
+			new MutationObserver(() => {
+				w.__texts.push(region?.textContent ?? "");
+			}).observe(region as Node, {
+				childList: true,
+				characterData: true,
+				subtree: true,
+			});
+		});
+		const link = copyIcon(page);
+		await link.click();
+		await expect(page.getByRole("status")).toHaveText("copied");
+		await link.click();
+		await expect
+			.poll(() =>
+				page.evaluate(
+					() => (window as unknown as { __texts: string[] }).__texts,
+				),
+			)
+			.toEqual(["copied", "", "copied"]);
+	});
+
 	test("the first-row tip is not clipped by the table wrapper", async ({
 		page,
 		context,
@@ -122,6 +158,28 @@ test.describe("denied", () => {
 		await link.click();
 		await expectFallback(page, link, abs(baseURL, PATH));
 		await link.click();
+		await expectFallback(page, link, abs(baseURL, PATH));
+	});
+});
+
+test.describe("denied, concurrent", () => {
+	test("a double click shows one fallback input", async ({ page, baseURL }) => {
+		await page.addInitScript(() => {
+			// Two writes are in flight at once; both reject.
+			Object.defineProperty(Clipboard.prototype, "writeText", {
+				configurable: true,
+				value: () =>
+					new Promise((_, reject) =>
+						setTimeout(
+							() => reject(new DOMException("denied", "NotAllowedError")),
+							50,
+						),
+					),
+			});
+		});
+		await page.goto("/iso/linux/");
+		const link = copyIcon(page);
+		await link.dblclick();
 		await expectFallback(page, link, abs(baseURL, PATH));
 	});
 });
@@ -181,6 +239,16 @@ test("modifier and middle clicks keep the default link behaviour", async ({
 	}
 	await reset();
 	await link.click({ button: "middle" });
+	expect(await recorded()).toEqual([false]);
+
+	// A synthetic click carrying button 1 (the auxclick path above never
+	// reaches the click listener) is ignored by the button guard.
+	await reset();
+	await link.evaluate((el) => {
+		el.dispatchEvent(
+			new MouseEvent("click", { bubbles: true, cancelable: true, button: 1 }),
+		);
+	});
 	expect(await recorded()).toEqual([false]);
 
 	await expect(link).not.toHaveClass(/copied/);

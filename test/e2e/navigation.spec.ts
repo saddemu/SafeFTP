@@ -55,6 +55,6 @@ test.describe("Italian", () => {
 		const sent = await res?.request().allHeaders();
 		expect(sent?.["accept-language"]).toMatch(/^it\b/);
 		await expect(page.locator("html")).toHaveAttribute("lang", "it");
-		await expect(page.locator(".count")).toHaveText("4 elementi");
+		await expect(page.locator(".count")).toHaveText("5 elementi");
 	});
 });

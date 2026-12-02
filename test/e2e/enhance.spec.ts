@@ -31,8 +31,8 @@ test.describe("copy link", () => {
 		}
 		await page.goto("/iso/linux/");
 		const link = page.locator("tr", { hasText: "hello.txt" }).locator("a.copy");
-		await link.click();
 		const clickedAt = Date.now();
+		await link.click();
 		await expect(link).toHaveClass(/copied/);
 		await expect(link.locator(".tip")).toHaveText("copied");
 		await expect(link.locator(".tip")).toHaveCount(1);

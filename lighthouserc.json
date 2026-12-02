@@ -3,7 +3,11 @@
 		"collect": {
 			"startServerCommand": "PORT=5898 node test/e2e/serve.mjs",
 			"startServerReadyPattern": "^ready ",
-			"url": ["http://127.0.0.1:5898/", "http://127.0.0.1:5898/iso/linux/"],
+			"url": [
+				"http://127.0.0.1:5898/",
+				"http://127.0.0.1:5898/iso/linux/",
+				"http://127.0.0.1:5898/-/search?q=deb"
+			],
 			"numberOfRuns": 1,
 			"settings": {
 				"preset": "desktop",

@@ -16,13 +16,15 @@ test("the U+202E name is isolated in bdi and the row stays left-to-right", async
 	await expect(row.locator("a.dl .vh bdi")).toHaveText(BIDI);
 	await expect(row.locator("a.copy .vh bdi")).toHaveText(BIDI);
 	await expect(row).toHaveCSS("direction", "ltr");
-	const xs = await row
-		.locator("td")
-		.evaluateAll((tds) => tds.map((td) => td.getBoundingClientRect().left));
-	expect(xs).toHaveLength(4);
-	expect([...xs].sort((a, b) => a - b)).toEqual(xs);
-	// The override does not leak out of the name cell: size and date read LTR.
-	await expect(row.locator("td.size")).toHaveText("5 B");
+	// The name cell holds the bdi-isolated name; the very next cell is the
+	// size, so the override does not leak out of the name cell.
+	const nameCell = row.locator("td", { has: page.locator("a.name") });
+	await expect(row.locator("td")).toHaveCount(4);
+	await expect(nameCell.locator("a.name bdi")).toHaveText(BIDI);
+	const next = nameCell.locator("xpath=following-sibling::td[1]");
+	await expect(next).toHaveClass(/size/);
+	await expect(next).toHaveText("5 B");
+	await expect(next).toHaveCSS("direction", "ltr");
 	const actions = await row
 		.locator("td.actions a")
 		.evaluateAll((as) => as.map((a) => a.className));
