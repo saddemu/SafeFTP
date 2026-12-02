@@ -111,6 +111,16 @@ jobs:
             go.sum
             tools/go.sum
             tools/golangci/go.sum
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Build embedded web assets
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          make web
       - name: Install minisign and coreutils
         run: |
           set -euo pipefail
