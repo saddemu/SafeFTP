@@ -456,9 +456,11 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
   - prints one line per difference: `MISMATCH` (same tuple, different hash), `CHANGED`
     (tuple differs), `MISSING` (not cached), `GONE` (cached, file absent) and
     `UNREADABLE`, then a summary line;
-  - exit code: without `-update`, `1` on any `MISMATCH` (or a config/cache error), else `0`;
-    with `-update`, `0` even with mismatches (one stderr warning per overwritten baseline);
-    `UNREADABLE` (including EIO on a failing disk) never changes the exit code;
+  - exit code: `0` clean; `1` on any `MISMATCH` (read-only run) or a config/cache error;
+    `2` on any `UNREADABLE` file (including EIO on a failing disk) with no `MISMATCH`, when
+    `-update` is refused because a server holds the cache lock, or on a usage error;
+    with `-update`, `0` even with mismatches (one stderr warning per overwritten baseline)
+    unless the lock is refused or an error occurs;
   - on an incomplete walk, `GONE` is marked "walk incomplete, not pruned" and `-update`
     deletes nothing; a source that walked empty is never pruned;
   - read-only by default (the cache is opened without creating anything); `-update`
@@ -493,7 +495,7 @@ If any root is writable, it logs `WARN`; with `strict: true` it exits.
 `:5803`, the same port published on the host loopback and used as the nginx upstream.
 `serve -config <path>` (default `/etc/safeftp/config.yaml`) loads the config and serves until
 SIGINT/SIGTERM, then shuts down gracefully (the hasher stops before the roots close).
-`verify [-config <path>] [-update]` is described in 3.9; it exits 1 on a mismatch only without `-update`, or on a config/cache error. `healthcheck [-url <url>]` (default
+`verify [-config <path>] [-update]` is described in 3.9; exit codes `0`/`1`/`2` as above (`2` for unreadable files, a refused cache lock or a usage error). `healthcheck [-url <url>]` (default
 `http://127.0.0.1:5803/-/healthz`) sends one `GET` with a 2 s timeout and exits 0 or 1.
 
 ## 4. Dependencies
@@ -521,10 +523,12 @@ few dev-only licences per package (BlueOak-1.0.0, PSF-2.0, FSL-1.1-Apache-2.0 fo
 
 ### Images
 
-- `node:<lts>-alpine` and `golang:1.27` are build stages only.
-- `gcr.io/distroless/static:nonroot` is the runtime.
+- `node:<lts>-alpine` and `golang:1.27-alpine` are build stages only.
+- `gcr.io/distroless/static-debian12:nonroot` is the runtime.
 
-All images are pinned by digest and kept current by Dependabot.
+All images are pinned by digest. Dependabot (docker ecosystem) bumps the ones in the
+`Dockerfile`; the pins it cannot see are bumped by hand (see CONTRIBUTING, "Maintenance of
+pinned tools").
 
 ## 5. Repository layout
 
@@ -572,20 +576,43 @@ identify the public repository and are the only owner-specific strings allowed i
 
 ## 6. Container and compose
 
-- **Dockerfile:**
-  1. `web` stage: `npm ci --ignore-scripts && node web/build.mjs`.
-  2. `build` stage: `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" ./cmd/safeftp`,
-     with `SOURCE_DATE_EPOCH` set for reproducibility.
-  3. Runtime: distroless static nonroot; `USER 65532:65532`; `HEALTHCHECK` with `safeftp healthcheck`.
+- **Dockerfile** (every base image pinned by `@sha256:`):
+  1. `web` stage (`--platform=$BUILDPLATFORM`): `npm ci --ignore-scripts && node web/build.mjs`.
+  2. `build` stage (`--platform=$BUILDPLATFORM`): `CGO_ENABLED=0 go build -trimpath
+     -ldflags "-s -w -buildid= -X 'main.version=${VERSION}'"` with `GOOS`/`GOARCH` from
+     `TARGETOS`/`TARGETARCH`, so Go cross-compiles and no RUN step ever runs under
+     emulation (no QEMU/binfmt anywhere). `SOURCE_DATE_EPOCH` is a build arg for reproducibility.
+  3. Runtime: `gcr.io/distroless/static-debian12:nonroot`; `USER 65532:65532`;
+     `HEALTHCHECK` = `safeftp healthcheck`. The image contains exactly two things: the
+     binary `/safeftp` and an empty cache directory `/var/cache/safeftp` (mode `0700`, owned
+     by 65532:65532), which a new named volume inherits so no root init step is needed.
+     No `testdata/`, no key material, no shell. `scripts/image-check.sh` (`make image-check`)
+     saves the image and asserts that exact file list, the user, the entrypoint and the
+     healthcheck.
+- **Reproducibility.** `make image-repro` builds `linux/amd64` twice with the same
+  `SOURCE_DATE_EPOCH` in an ephemeral `docker-container` builder (digest-pinned
+  `moby/buildkit`, `rewrite-timestamp=true`) and requires identical image config digests.
 - **compose.yaml:**
   - `read_only: true`, `user: "65532:65532"`, `cap_drop: [ALL]`;
   - `security_opt: [no-new-privileges:true]`;
   - `tmpfs: /tmp:size=8m`;
-  - `pids_limit: 64`, `mem_limit: 128m`, `cpus: 1.0`, `GOMEMLIMIT=100MiB`;
+  - `pids_limit: 256` (counts Go OS threads: keep above `limits.downloads_total` + ~32), `mem_limit: 128m`, `memswap_limit: 128m` (no swap), `cpus: 1.0`,
+    `GOMEMLIMIT=100MiB`;
+  - `stop_grace_period: 75s` (worst-case graceful shutdown is about 70 s);
   - data mounts `:ro`;
-  - named volume `cache`;
+  - named volume `cache` at `/var/cache/safeftp`;
   - `ports: ["127.0.0.1:5803:5803"]`;
-  - healthcheck.
+  - a fixed subnet `172.30.53.0/24` (gateway `172.30.53.1`);
+  - healthcheck with `start_interval` (needs Docker Engine 25+);
+  - `local` log driver with rotation;
+  - the minisign key as a Docker secret at `/run/secrets/minisign.key` (host file
+    `chown 65532` and `chmod 0400`: compose file secrets keep the host owner and mode).
+- **Smoke tests** (`scripts/compose-smoke.sh`, CI job `container`): start the real stack
+  with a generated fixture tree and assert the hardening, the `:ro` data, cache persistence
+  across a restart, security headers, Range, and the logged client IP for a forged
+  `X-Forwarded-For`. The scripts need Compose 2.24+ (`!reset`/`!override` in their
+  override file) and use the fixed subnet, so `compose-smoke.sh` and `nginx-check.sh` cannot
+  run at the same time, nor next to a stack on that subnet.
 - **No bundled TLS proxy (Deviation).** The brief's Caddy `tls` profile is dropped;
   the operator runs nginx on the host.
   - nginx connects to `127.0.0.1:5803`. Docker's userland proxy makes that connection
@@ -593,19 +620,24 @@ identify the public repository and are the only owner-specific strings allowed i
     therefore has a fixed private subnet, and the example config trusts only that
     gateway address in `trusted_proxies`.
   - `examples/nginx.conf.example` covers:
-    - TLS, `http2`, optional `http3`, and the HTTP→HTTPS redirect;
-    - `limit_except GET HEAD { deny all; }`;
-    - `proxy_buffering off` and `proxy_max_temp_file_size 0`, so 50 GB files are
-      never spooled to nginx temp files;
+    - TLS, `http2`, optional `http3`, and the HTTP→HTTPS redirect (ACME http-01 note);
+    - GET/HEAD only (`405` with `Allow`, plus `limit_except GET HEAD { deny all; }`);
+    - `proxy_buffering off`, `proxy_request_buffering off` and `proxy_max_temp_file_size 0`,
+      so 50 GB files are never spooled to nginx temp files;
     - Range and `If-Range` pass-through;
-    - long `proxy_read_timeout` and `send_timeout` for slow, long transfers;
+    - `proxy_connect_timeout 5s` and explicit long `proxy_read_timeout`, `proxy_send_timeout`
+      and `send_timeout` for slow, long transfers (R11);
     - `proxy_set_header X-Forwarded-For $remote_addr`, which overwrites the header
       instead of appending to it;
     - `gzip off` for file paths;
     - an upstream keepalive pool;
+    - a search-safe `log_format` (`$uri`, not `$request`) for the search routes and at
+      server level (R14);
+    - a commented per-/48 `limit_req` setup (R10);
     - a commented `real_ip_header CF-Connecting-IP` block for anyone behind Cloudflare.
 
-    HSTS is emitted by the app (`hsts: true`), not duplicated in nginx.
+    HSTS is emitted by the app (`hsts: true`), not duplicated in nginx. `scripts/nginx-check.sh`
+    runs `nginx -t` and a containerised nginx to app Range, no-spooling and header test.
 - The uid 65532 must be able to read the host data. The README documents the
   options: world-readable files, or a group added with `group_add`.
 
@@ -616,22 +648,36 @@ Every workflow:
 - pins every action by full commit SHA, with a version comment;
 - runs `step-security/harden-runner` in audit mode.
 
+**Tool pinning, minimal third-party actions.** `ci.yml` and `release.yml` use only GitHub-owned
+actions (`actions/*`, `github/*`) and `step-security/harden-runner`. `scorecard.yml`
+additionally uses `ossf/scorecard-action` (SHA-pinned, allow-listed; job permissions
+`actions: read`, `contents: read`, `security-events: write` for the SARIF upload and
+`id-token: write` to publish results). Every other tool runs from a container
+image pinned by `@sha256:` (Trivy, hadolint, BuildKit, helper images) or from a release binary
+whose SHA-256 is verified before use (gitleaks, cosign, syft; `scripts/release-tools.sh`). Trivy
+is deliberately never used through its action (see the comment in `ci.yml`).
+
 | Workflow | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | push, pull_request | **go**: gofumpt check, golangci-lint, `go test -race -coverprofile`, coverage gate (resolve and search ≥ 90%), fuzz 30 s per target, govulncheck. **web**: `npm ci --ignore-scripts`, biome ci, `tsc --noEmit`, build. **e2e**: Playwright chromium and webkit, axe, html-validate, Lighthouse CI (a11y and best-practices ≥ 95). **container**: hadolint, `docker build` (no push), Trivy image and fs (fails on HIGH/CRITICAL), compose smoke test, `nginx -t` on `examples/nginx.conf.example` in a pinned `nginx` container (self-signed test cert). **secrets**: gitleaks over full history (pinned binary, checksum-verified). **minisign**: installs minisign ≥ 0.10 and GNU `sha256sum` (the job fails if either is missing), runs the interop, golden and sums tests, and checks served `.minisig` files with the real `minisign -V` (`scripts/minisign-interop.sh`). |
+| `ci.yml` | push, pull_request | **go**: gofumpt check, golangci-lint, `go test -race -coverprofile`, coverage gate (resolve and search ≥ 90%), fuzz 30 s per target, govulncheck. **web**: `npm ci --ignore-scripts`, biome ci, `tsc --noEmit`, build. **e2e**: Playwright chromium and webkit, axe, html-validate, Lighthouse CI (a11y and best-practices ≥ 95). **container**: `make lint-docker` (hadolint), `make image image-check image-repro`, Trivy image and filesystem scans (fail on HIGH/CRITICAL, unfixed ignored; digest-pinned image), `scripts/compose-smoke.sh` and `scripts/nginx-check.sh`. **secrets**: gitleaks over full history (pinned binary, checksum-verified). **minisign**: installs minisign ≥ 0.10 and GNU `sha256sum` (the job fails if either is missing), runs the interop, golden and sums tests, and checks served `.minisig` files with the real `minisign -V` (`scripts/minisign-interop.sh`). |
 | `codeql.yml` | push, PR, weekly | CodeQL `go` and `javascript-typescript` |
 | `scorecard.yml` | push to main, weekly | OpenSSF Scorecard, SARIF to code scanning, publish results |
 | `dependency-review.yml` | pull_request | fail on vulnerable or disallowed-license dependencies |
-| `release.yml` | tag `v*` | runs in the `release` environment, which needs the owner's manual approval before anything is pushed; buildx multi-arch (amd64 and arm64), push to GHCR, cosign keyless sign, syft SBOM attestation, `actions/attest-build-provenance` |
+| `release.yml` | tag `v*` | **verify** (read-only token): tag name validated and the tagged commit must be on `main`; lint and test; builds both architectures with the release flags (digest-pinned `moby/buildkit` in an ephemeral `docker-container` builder, `rewrite-timestamp=true`, `SOURCE_DATE_EPOCH` = tag commit time), content-checks each with `image-check`, computes the index digest without pushing, Trivy scan. **publish** (environment `release`, which requires the owner's manual approval): rebuilds without pushing and refuses to push unless it reproduces the index digest `verify` checked; pushes to GHCR; `cosign sign --recursive` (keyless, index and platform manifests); per-platform syft SPDX SBOMs attested to the platform digests (`actions/attest-sbom`); `actions/attest-build-provenance` on the index. Only `publish` has `packages: write`, `id-token: write` and `attestations: write`. No QEMU/binfmt (see section 6). |
 
 - **Dependabot** (native, no third-party app): gomod (root and tools), npm,
-  docker, github-actions; weekly, grouped minor/patch. Picked over Renovate.
+  docker, github-actions; weekly, grouped minor/patch. Picked over Renovate. It cannot see
+  `HADOLINT_IMAGE` and `BUILDKIT_IMAGE` in the Makefile or the Trivy digest in the workflows;
+  those are bumped by hand.
 - **pre-commit:** gofumpt, golangci-lint (fast set), biome, gitleaks
   `protect --staged`, hadolint, end-of-file and trailing-whitespace fixers.
-- **Makefile targets:** `fmt lint test fuzz e2e scan build image bench web clean`.
+- **Makefile targets:** `fmt lint test fuzz scan e2e lhci build web lint-web web-repro bench
+  lint-docker image image-check image-repro`.
 
 Repository settings the owner enables on GitHub (documented in CONTRIBUTING; I cannot change them):
 - branch protection or ruleset on `main` with required checks;
+- the `release` environment (required reviewer, deployment tags `v*`; it already exists) and
+  the tag ruleset `Release-tag` for `v*` (created disabled; enable it before the first release);
 - private vulnerability reporting;
 - secret scanning with push protection;
 - Dependabot alerts.
