@@ -149,13 +149,62 @@ func TestVerifyUnreadable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
 	code, out, _ := verify(t, "-config", cfg)
-	if code != 0 {
-		t.Fatalf("code = %d out=%q", code, out)
+	if code != 2 {
+		t.Fatalf("code = %d, want 2 (UNREADABLE) out=%q", code, out)
 	}
 	want := "UNREADABLE docs/main/secret.txt\n" +
 		"verified 0 files: 0 mismatches, 0 changed, 0 missing, 0 gone, 1 unreadable\n"
 	if out != want {
 		t.Fatalf("out = %q\nwant %q", out, want)
+	}
+}
+
+// An UNREADABLE file with a MISMATCH elsewhere is a 1 (read-only); under
+// -update nothing but a lock or I/O error makes the exit non-zero.
+func TestVerifyExitCodePrecedence(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-000 files")
+	}
+	cfg, data, cache := verifyEnv(t)
+	write(t, filepath.Join(data, "bad.txt"), "alpha")
+	seed(t, data, cache, "bad.txt")
+	// Same size and mtime as the seeded stat tuple, different content.
+	fi, err := os.Stat(filepath.Join(data, "bad.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(data, "bad.txt"), "ALPHA")
+	if err := os.Chtimes(filepath.Join(data, "bad.txt"), fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(data, "secret.txt")
+	write(t, secret, "x")
+	if err := os.Chmod(secret, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(secret, 0o600) })
+	code, out, _ := verify(t, "-config", cfg)
+	if code != 1 || !strings.Contains(out, "MISMATCH docs/main/bad.txt") || !strings.Contains(out, "UNREADABLE docs/main/secret.txt") {
+		t.Fatalf("read-only: code=%d out=%q, want 1 with both lines", code, out)
+	}
+	code, out, _ = verify(t, "-config", cfg, "-update")
+	if code != 0 {
+		t.Fatalf("-update: code=%d out=%q, want 0", code, out)
+	}
+}
+
+func TestVerifyUsageDocumentsExitCodes(t *testing.T) {
+	_, _, errb := verify(t, "-h")
+	for _, want := range []string{
+		"exit 0: clean",
+		"exit 1: any MISMATCH",
+		"exit 2: any UNREADABLE",
+		"or a usage error",
+		"-update refuses to run while a server holds the cache",
+	} {
+		if !strings.Contains(errb, want) {
+			t.Errorf("usage lacks %q:\n%s", want, errb)
+		}
 	}
 }
 

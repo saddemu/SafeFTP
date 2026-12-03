@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,13 @@ func newIntegrityFixture(t *testing.T, mut ...func(*config.Config)) *ifixture {
 // newIntegrityFixtureWith also lets the caller adjust the server Options.
 func newIntegrityFixtureWith(t *testing.T, opt func(*Options), mut ...func(*config.Config)) *ifixture {
 	t.Helper()
+	return newIntegrityFixtureHasher(t, integrity.HasherOptions{Wall: farFuture}, opt, mut...)
+}
+
+// newIntegrityFixtureHasher is newIntegrityFixtureWith with explicit hasher
+// options.
+func newIntegrityFixtureHasher(t *testing.T, ho integrity.HasherOptions, opt func(*Options), mut ...func(*config.Config)) *ifixture {
+	t.Helper()
 	f := &ifixture{}
 	f.fixture = newFixtureWith(t, func(o *Options) {
 		if opt != nil {
@@ -48,7 +56,7 @@ func newIntegrityFixtureWith(t *testing.T, opt func(*Options), mut ...func(*conf
 		if f.cache, err = integrity.OpenCache(t.TempDir(), o.Logger); err != nil {
 			t.Fatal(err)
 		}
-		f.hasher = integrity.NewHasher(o.Resolver, f.cache, integrity.HasherOptions{Wall: farFuture}, o.Logger)
+		f.hasher = integrity.NewHasher(o.Resolver, f.cache, ho, o.Logger)
 		t.Cleanup(func() { _ = f.hasher.Stop(t.Context()) })
 		o.Cache, o.Hasher = f.cache, f.hasher
 	}, mut...)
@@ -99,8 +107,14 @@ func sums503Page(t *testing.T, lang i18n.Lang) string {
 }
 
 func TestSumsEndpoint(t *testing.T) {
-	f := newIntegrityFixture(t)
+	// A 503 enqueues the missing files. Once stalled is set the hasher
+	// crawls at 1 B/s, so the later 503 checks cannot race with it.
+	var stalled atomic.Bool
+	f := newIntegrityFixtureHasher(t, integrity.HasherOptions{
+		Wall: farFuture, Busy: stalled.Load, BusyBytesPerSec: 1,
+	}, nil)
 	f.hash(t, "sub/x.txt")
+	stalled.Store(true)
 	const path = "/-/sums/iso/linux/sub/SHA256SUMS"
 	body := hexSum("x\n") + "  x.txt\n"
 	etag := `"` + hexSum(body)[:32] + `"`
@@ -180,6 +194,24 @@ func TestSumsEndpoint(t *testing.T) {
 		if rec := f.do(m, path); rec.Code != 405 {
 			t.Errorf("%s: %d, want 405", m, rec.Code)
 		}
+	}
+}
+
+// TestSumsOnDemandEnqueue: a 503 enqueues the directory's missing files, so
+// the next request is served without any rescan (no scanner is wired).
+func TestSumsOnDemandEnqueue(t *testing.T) {
+	f := newIntegrityFixture(t)
+	const path = "/-/sums/iso/linux/many/SHA256SUMS"
+	if rec := f.do("GET", path); rec.Code != 503 {
+		t.Fatalf("first request: %d, want 503", rec.Code)
+	}
+	f.idle(t)
+	rec := f.do("GET", path)
+	if rec.Code != 200 {
+		t.Fatalf("after hashing: %d %q, want 200", rec.Code, rec.Body.String())
+	}
+	if n := strings.Count(rec.Body.String(), "\n"); n != 5 {
+		t.Fatalf("lines = %d in %q, want 5", n, rec.Body.String())
 	}
 }
 

@@ -86,6 +86,12 @@ func (s *server) sums(w http.ResponseWriter, r *http.Request, raw string) {
 		return
 	}
 	if !res.Complete {
+		// Hash the missing files now rather than waiting for the next
+		// rescan, so Retry-After is honest. Enqueue deduplicates, and the
+		// HTML rate limiter above already bounds how often this runs.
+		if s.hasher != nil {
+			s.hasher.Enqueue(res.MissingJobs...)
+		}
 		s.writeSumsProgress(w, r, lang)
 		return
 	}

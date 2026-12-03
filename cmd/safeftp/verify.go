@@ -70,7 +70,13 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	update := fl.Bool("update", false, "write the fresh hashes to the cache")
 	fl.Usage = func() {
 		_, _ = fmt.Fprintln(stderr, "usage: safeftp verify [-config path] [-update]")
-		_, _ = fmt.Fprintln(stderr, "Re-hashes every eligible file and compares it with the cache; exit 1 on any MISMATCH.")
+		_, _ = fmt.Fprintln(stderr, "Re-hashes every eligible file and compares it with the cache.")
+		_, _ = fmt.Fprintln(stderr, "Exit codes (CHANGED, MISSING and GONE are informational):")
+		_, _ = fmt.Fprintln(stderr, "  exit 0: clean")
+		_, _ = fmt.Fprintln(stderr, "  exit 1: any MISMATCH (read-only), or a configuration or cache error")
+		_, _ = fmt.Fprintln(stderr, "  exit 2: any UNREADABLE file with no MISMATCH, -update refused (see below), or a usage error")
+		_, _ = fmt.Fprintln(stderr, "With -update the exit is 0 unless the lock is refused or an error occurs.")
+		_, _ = fmt.Fprintln(stderr, "-update refuses to run while a server holds the cache (exit 2): stop the server first.")
 		_, _ = fmt.Fprintln(stderr, "If the walk is incomplete (unreadable subtree), GONE lines are marked \"walk incomplete, not pruned\"")
 		_, _ = fmt.Fprintln(stderr, "and -update deletes no cache entries.")
 		fl.PrintDefaults()
@@ -101,6 +107,15 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		if err := config.CheckCacheDir(cfg); err != nil {
 			return fail(err)
 		}
+		unlock, lerr := integrity.LockCacheDir(cfg.CacheDir)
+		if lerr != nil {
+			if errors.Is(lerr, integrity.ErrCacheLocked) {
+				_, _ = fmt.Fprintf(stderr, "safeftp: %s\n", cacheLockedMsg)
+				return 2
+			}
+			return fail(lerr)
+		}
+		defer unlock()
 		cache, err = integrity.OpenCache(cfg.CacheDir, logger)
 	} else {
 		cache, err = integrity.OpenCacheReadOnly(cfg.CacheDir, logger)
@@ -201,8 +216,11 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 		return 0
 	}
-	if mismatch > 0 {
+	switch {
+	case mismatch > 0:
 		return 1
+	case un > 0:
+		return 2
 	}
 	return 0
 }

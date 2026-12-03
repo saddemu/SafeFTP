@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -107,5 +108,54 @@ func TestValidateSigningPublicKey(t *testing.T) {
 	c.Signing.PublicKey = manualPubKey
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSigningWarnings(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix mode bits")
+	}
+	keyBytes, err := os.ReadFile(testKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	key := func(mode os.FileMode) string {
+		p := filepath.Join(dir, "k"+mode.String())
+		if err := os.WriteFile(p, keyBytes, 0o600); err != nil { //nolint:gosec // G703: p is under t.TempDir()
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name string
+		s    Signing
+		want []string
+	}{
+		{"0400", Signing{KeyFile: key(0o400)}, nil},
+		{"0600", Signing{KeyFile: key(0o600)}, nil},
+		{"group readable", Signing{KeyFile: key(0o640)}, []string{"signing.key_file is readable by group or others; chmod 0400"}},
+		{"world readable", Signing{KeyFile: key(0o604)}, []string{"signing.key_file is readable by group or others; chmod 0400"}},
+		{"public only", Signing{PublicKey: manualPubKey}, []string{"signing.public_key is set without signing.key_file: the server serves no SHA256SUMS.minisig"}},
+		{"nothing", Signing{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validConfig()
+			c.Signing = tc.s
+			k, err := CheckSigning(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			if k != nil {
+				got = k.Warnings
+			}
+			if len(got) != len(tc.want) || (len(got) == 1 && got[0] != tc.want[0]) {
+				t.Fatalf("warnings = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
