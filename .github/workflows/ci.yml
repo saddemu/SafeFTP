@@ -215,3 +215,82 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
+
+  container:
+    name: container
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # aquasec/trivy v0.76.2 (released 2026-11-05), multi-arch index digest; identical on
+      # ghcr.io/aquasecurity/trivy:0.76.2. Trivy suffered a supply-chain compromise in March 2026
+      # (credential stealer in binaries, Docker Hub/GHCR/ECR images, trivy-action and
+      # setup-trivy). Affected: v0.69.4 (2026-03-19), Docker Hub v0.69.5 and v0.69.6
+      # (2026-03-22/23), trivy-action 0.0.1-0.34.2, unpinned setup-trivy. v0.76.2 is newer than
+      # every affected release. Advisory:
+      # https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23
+      # Only the container image is used (pinned by digest); no trivy-action or setup-trivy.
+      TRIVY_IMAGE: aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      CI: 'true'
+      SAFEFTP_SMOKE_NOBUILD: '1'
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docker versions
+        # the smoke scripts generate compose override files that use the !reset and !override tags, which need Docker Compose 2.24 or newer.
+        run: |
+          set -euo pipefail
+          docker version
+          docker compose version
+          v="$(docker compose version --short)"
+          v="${v#v}"
+          if [ "$(printf '%s\n' 2.24.0 "$v" | sort -V | head -n1)" != "2.24.0" ]; then
+            echo "Docker Compose $v is older than 2.24 (needed for !reset and !override)" >&2
+            exit 1
+          fi
+      - name: Lint Dockerfile
+        run: |
+          set -euo pipefail
+          make lint-docker
+      - name: Build image and check its contents
+        run: |
+          set -euo pipefail
+          make image image-check
+      - name: Reproducible image build
+        run: |
+          set -euo pipefail
+          make image-repro
+      - name: Trivy image scan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy-image" "$RUNNER_TEMP/trivy-cache"
+          docker save safeftp:dev -o "$RUNNER_TEMP/trivy-image/image.tar"
+          docker run --rm \
+            -v "$RUNNER_TEMP/trivy-image:/image:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/cache" \
+            "$TRIVY_IMAGE" image --cache-dir /cache --input /image/image.tar \
+            --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+      - name: Trivy filesystem scan
+        # Verified clean without skips: the minisign testdata fixtures do not trip the secret scanner.
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/cache" \
+            "$TRIVY_IMAGE" fs --cache-dir /cache \
+            --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret,misconfig /src
+      - name: Compose smoke test
+        run: |
+          set -euo pipefail
+          bash scripts/compose-smoke.sh
+      - name: nginx example check
+        run: |
+          set -euo pipefail
+          bash scripts/nginx-check.sh

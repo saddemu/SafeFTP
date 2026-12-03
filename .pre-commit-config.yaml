@@ -4,6 +4,7 @@ repos:
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^web/fonts/OFL\.txt$
       - id: end-of-file-fixer
       - id: check-yaml
       - id: check-merge-conflict
@@ -18,7 +19,7 @@ repos:
   - repo: https://github.com/hadolint/hadolint
     rev: 2eece55955ced00200be9729e9728cb7dacca505  # frozen: v2.15.1
     hooks:
-      # Matches Dockerfile* only; a no-op until the first Dockerfile exists.
+      # Matches Dockerfile* only; needs Docker running locally.
       - id: hadolint-docker
 
   - repo: local
