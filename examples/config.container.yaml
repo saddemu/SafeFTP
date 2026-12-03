@@ -1,0 +1,38 @@
+# SafeFTP configuration for the container (see compose.yaml). Copy to
+# ./config.yaml next to compose.yaml. Paths are inside the container: they
+# must match the read-only mounts declared in compose.yaml. Full reference:
+# examples/config.yaml.example.
+
+site_name: "Example Files"
+base_url: "https://files.example.com"
+
+listen: ":5803"
+
+sections:
+  - name: iso
+    sources:
+      - name: linux
+        path: /data/iso
+  - name: media
+    sources:
+      - name: film
+        path: /data/media
+
+# Only the gateway of the compose network (fixed in compose.yaml) is trusted:
+# requests reach the container through 127.0.0.1:5803 from that address, and
+# the host reverse proxy overwrites X-Forwarded-For.
+trusted_proxies: ["172.30.53.1/32"]
+
+hsts: true
+
+# Each download blocked on disk or NFS holds one OS thread, so keep pids_limit
+# in compose.yaml above limits.downloads_total + ~32 (default total 128, so
+# pids_limit 256). See examples/config.yaml.example for the limits section.
+
+# Named volume "cache" mounted by compose.yaml.
+cache_dir: /var/cache/safeftp
+
+# Optional minisign signing; enable the compose secret first (its host file
+# must be chown 65532 and chmod 0400).
+# signing:
+#   key_file: /run/secrets/minisign.key
