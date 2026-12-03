@@ -1,0 +1,108 @@
+# SafeFTP hardened compose file: read-only public file server behind a host
+# reverse proxy (see examples/nginx.conf.example). Copy config.container.yaml from
+# examples/ to ./config.yaml next to this file and adjust it.
+#
+#   docker compose up -d                 # pulls ghcr.io/saddemu/safeftp:${SAFEFTP_TAG:-latest}
+#   docker compose up -d --build         # or build locally from ./Dockerfile
+#
+# The port is published on 127.0.0.1 ONLY. Put nginx (or another proxy) on the
+# host in front of it; that proxy MUST overwrite X-Forwarded-For with
+# $remote_addr. From the host the app sees the network gateway (172.30.53.1)
+# as peer, which is the only address in trusted_proxies.
+name: safeftp
+
+services:
+  safeftp:
+    image: ghcr.io/saddemu/safeftp:${SAFEFTP_TAG:-latest}
+    build: .
+    restart: unless-stopped
+    # Worst-case graceful shutdown: HTTP drain + scanner + hasher is ~70 s.
+    stop_grace_period: 75s
+
+    # --- hardening -----------------------------------------------------
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=8m
+    # Counts Go OS threads (each download blocked on disk/NFS holds one); keep
+    # above limits.downloads_total + ~32.
+    pids_limit: 256
+    # Sized for the ~1,000-file design point. The in-memory index costs about
+    # 0.4 KB per file; for a large tree raise BOTH values together, keeping
+    # GOMEMLIMIT roughly 20% below mem_limit. At the 200,000-file cap a
+    # rescan peaks around 150 MB of index, e.g. mem_limit: 384m with
+    # GOMEMLIMIT=320MiB.
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 1.0
+    environment:
+      GOMEMLIMIT: 100MiB
+
+    ports:
+      - "127.0.0.1:5803:5803"
+
+    configs:
+      - source: safeftp_config
+        target: /etc/safeftp/config.yaml
+
+    volumes:
+      # Writable cache (hashes, search index). Named volume, the only
+      # writable path besides /tmp. The image ships /var/cache/safeftp as an
+      # empty 0700 dir owned by 65532, which a new named volume inherits.
+      - cache:/var/cache/safeftp
+      # Data mounts: ALWAYS read-only. Paths must match config.yaml sources.
+      # - /srv/iso:/data/iso:ro
+      # - /mnt/data/media:/data/media:ro
+
+    # If the data is not world-readable on the host, grant read access through
+    # a group instead of loosening permissions or running as root:
+    # group_add:
+    #   - "1500"   # numeric gid that owns the data on the host
+
+    # Optional manifest signing (minisign). Enable the secret below and set
+    # signing.key_file: /run/secrets/minisign.key in config.yaml.
+    # secrets:
+    #   - minisign_key
+
+    # Restates the image HEALTHCHECK explicitly.
+    healthcheck:
+      test: ["CMD", "/safeftp", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      start_interval: 2s
+      retries: 3
+
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+    networks:
+      - safeftp
+
+configs:
+  safeftp_config:
+    file: ./config.yaml
+
+# Signing key as a Docker secret: never in the repo, never in the image.
+# Compose file secrets keep the host file's owner and mode, and the app warns
+# when the key is group/world-readable, so prepare it on the host with:
+#   sudo chown 65532:65532 ./secrets/minisign.key && sudo chmod 0400 ./secrets/minisign.key
+# secrets:
+#   minisign_key:
+#     file: ./secrets/minisign.key
+
+volumes:
+  cache:
+
+networks:
+  safeftp:
+    ipam:
+      config:
+        - subnet: 172.30.53.0/24
+          gateway: 172.30.53.1

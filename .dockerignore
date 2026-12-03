@@ -7,3 +7,12 @@
 !package.json
 !package-lock.json
 !tsconfig.json
+# Excluded after the re-includes so they win: no test fixtures or key material,
+# and web/dist is built inside the image.
+**/testdata
+**/*.key
+web/dist
+**/node_modules
+bin
+test
+docs

@@ -32,7 +32,139 @@ curl -I http://127.0.0.1:5803/
 ```
 
 The server speaks plain HTTP. In production it must sit behind a TLS-terminating reverse
-proxy such as nginx (examples will land in `examples/` in M6).
+proxy such as nginx; see [Behind nginx](#behind-nginx).
+
+## Deploy with Docker Compose
+
+The image is `ghcr.io/saddemu/safeftp` (distroless, runs as uid/gid 65532, no shell). The
+supplied `compose.yaml` runs it read-only and publishes the port on `127.0.0.1` only; a
+reverse proxy on the host terminates TLS.
+
+1. Copy `compose.yaml` and `examples/config.container.yaml` to a directory on the host and
+   rename the config to `config.yaml`. Set `base_url` and the sections; the paths in the
+   config are paths inside the container. The container runs as uid 65532, so the file must
+   be readable by it (for example `chmod 0644 config.yaml`); compose `configs` keep the host
+   file mode and owner.
+2. Add one read-only mount per source in `compose.yaml`. Always keep the `:ro` suffix:
+
+   ```yaml
+   volumes:
+     - cache:/var/cache/safeftp
+     - /srv/iso:/data/iso:ro
+     - /mnt/data/media:/data/media:ro
+   ```
+
+   A writable data mount makes the server log a warning; with `strict: true` it refuses to
+   start.
+3. `docker compose up -d` pulls `ghcr.io/saddemu/safeftp:${SAFEFTP_TAG:-latest}`. Pin
+   `SAFEFTP_TAG` to a release (for example `v1.2.3`), or build locally with
+   `docker compose up -d --build`. Then check `curl -I http://127.0.0.1:5803/`.
+
+Things to know:
+
+- **Permissions.** The process runs as uid 65532 and needs read access to the data. Prefer
+  granting it through a group (uncomment `group_add` in `compose.yaml` and give the numeric
+  gid that owns the data) over making the files world-readable. Never run it as root.
+- **Cache volume.** The named volume `cache` at `/var/cache/safeftp` is the only writable
+  path besides the 8 MB tmpfs on `/tmp`; it holds the hash cache and checkpoints. The image
+  ships that directory empty, mode `0700`, owned by 65532, so a new volume inherits the
+  right owner. Keep the volume across upgrades to avoid rehashing everything. If you
+  replace it with a bind mount, `chown 65532:65532` it yourself.
+- **Real client IP.** nginx on the host reaches the app through Docker's userland proxy, so
+  the app sees the compose network gateway as the peer. The network therefore has a fixed
+  subnet `172.30.53.0/24` and the config trusts only its gateway: `trusted_proxies:
+  ["172.30.53.1/32"]`. Keep both in sync. Do not trust a wider range: any trusted peer can
+  set the client IP through `X-Forwarded-For`. If the subnet clashes with one of yours,
+  change it in `compose.yaml` and `trusted_proxies` together.
+- **Signing key.** Enable the `secrets:` entries in `compose.yaml` and set
+  `signing.key_file: /run/secrets/minisign.key`. A compose file secret keeps the host
+  file's owner and mode, so prepare the key on the host or the app logs a key-mode warning:
+  `sudo chown 65532:65532 secrets/minisign.key && sudo chmod 0400 secrets/minisign.key`. The key
+  must never be in the repository or the image.
+- **Resource limits.** Defaults: `mem_limit: 128m` (with `memswap_limit: 128m`, so no
+  swap), `GOMEMLIMIT=100MiB`, `cpus: 1.0`, `pids_limit: 256`. They fit the ~1,000-file design
+  point. The index costs about 0.4 KB per file (see Search), and a rescan briefly holds the old and the
+  new index. For a large tree raise both values together and keep `GOMEMLIMIT` about 20% below
+  `mem_limit`: at the 200,000-file cap a rescan peaks around 150 MB of index, so use for example
+  `mem_limit: 384m` with `GOMEMLIMIT=320MiB`.
+- **Shutdown.** `stop_grace_period: 75s` covers the worst-case drain (HTTP, scanner and
+  hasher, about 70 s). Docker's default of 10 s would kill a long download or hash.
+- **Docker versions.** The healthcheck uses `start_interval`, which needs Docker Engine 25
+  or newer. The repository's smoke scripts (not `compose.yaml` itself) need Compose 2.24 or
+  newer.
+- **Egress.** The container has network egress (a published port rules out an `internal`
+  network). If you do not want that, drop outbound traffic from `172.30.53.0/24` with a rule in
+  Docker's `DOCKER-USER` chain (threat-model R5).
+- **Logs.** The `local` log driver rotates at 10 MB x 5 files.
+
+## Behind nginx
+
+`examples/nginx.conf.example` is a complete, commented configuration for nginx on the
+host: TLS with `http2` (optional `http3`), an HTTP to HTTPS redirect, and a
+file-friendly proxy setup. Copy it to `/etc/nginx/conf.d/`, replace `files.example.com`,
+point `ssl_certificate` at your certificate, and run `nginx -t`. The points that matter:
+
+- **Streaming, never spooling.** `proxy_buffering off`, `proxy_request_buffering off` and
+  `proxy_max_temp_file_size 0`, and `gzip off`, so a 50 GB ISO does not touch nginx's disk. `Range`
+  and `If-Range` pass through, so resumes work.
+- **Long transfers.** `proxy_read_timeout`, `proxy_send_timeout` and `send_timeout` are
+  1 hour, so a slow but alive client is not cut off; `proxy_connect_timeout 5s` makes an
+  unreachable app fail fast. They are not a real bound on a hung filesystem (threat-model R11):
+  the app's own listing deadline is the primary protection, and with a 1 h `proxy_read_timeout`
+  nginx would only drop such a request after an hour. Tighten it if your files are small.
+- **Client IP.** `X-Forwarded-For` is overwritten with `$remote_addr`, never appended. The app
+  trusts only the compose gateway (see above). No HSTS in nginx: the app emits it
+  (`hsts: true`).
+- **GET and HEAD only.** Anything else gets `405` with `Allow: GET, HEAD`.
+- **Search privacy (R14).** nginx's `combined` format logs `$request`, including `?q=`
+  search terms. The example logs `$uri` instead (format `safeftp_nosearch`) for the search
+  routes and for server-level errors. Keep nginx's `error_log` at `error` or above, and
+  restrict who can read the logs, if search privacy matters.
+- **Rate limiting (R10).** A commented `limit_req` setup keys IPv6 clients by /48. The
+  app has its own per-IP limits, but a flood from many addresses is best stopped at the
+  edge. Tune the rates before enabling it.
+- **Cloudflare.** A commented `real_ip_header CF-Connecting-IP` block is included. Enable it
+  only if nginx accepts connections exclusively from Cloudflare's published ranges (firewall
+  them); otherwise anyone can forge the header.
+
+## Verifying release images
+
+Every release image is built by the `release` workflow, signed with cosign (keyless) and has
+an SPDX SBOM and SLSA build provenance attached. The workflow prints the digests in the
+`Build and push multi-arch image` step of the run: the index digest (`Published ...@sha256:...`)
+and one `Platform digest linux/<arch>` line per architecture. Verify the index (needs
+cosign 3 or newer and a recent `gh`):
+
+```sh
+cosign verify ghcr.io/saddemu/safeftp@<index-digest> \
+  --certificate-identity-regexp '^https://github\.com/saddemu/SafeFTP/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/saddemu/safeftp@<index-digest> -R saddemu/SafeFTP \
+  --signer-workflow saddemu/SafeFTP/.github/workflows/release.yml
+```
+
+The SBOMs are attested to each platform manifest, so use the platform digest for them:
+
+```sh
+gh attestation verify oci://ghcr.io/saddemu/safeftp@<platform-digest> -R saddemu/SafeFTP \
+  --signer-workflow saddemu/SafeFTP/.github/workflows/release.yml \
+  --predicate-type https://spdx.dev/Document/v2.3
+```
+
+Add `--source-ref refs/tags/vX.Y.Z` to pin a specific release. To see the digest of a tag you
+pulled: `docker buildx imagetools inspect ghcr.io/saddemu/safeftp:vX.Y.Z`. Deploy by digest
+(`image: ghcr.io/saddemu/safeftp@sha256:...`) if you want to run exactly what you verified.
+
+## Upgrading
+
+```sh
+docker compose pull          # or set SAFEFTP_TAG to the new release first
+docker compose up -d
+```
+
+Read `CHANGELOG.md` first. The cache volume is kept, so unchanged files are not rehashed. The
+container is replaced after a graceful stop of up to 75 s. To roll back, set `SAFEFTP_TAG` to
+the previous version and run `docker compose up -d` again.
 
 ## Search
 
@@ -51,7 +183,10 @@ it is being built until the first scan ends). It is refreshed every `rescan_inte
 (default `10m`, minimum `30s`); a new or deleted file shows up after the next rescan. The
 index holds at most 200,000 files; sections fill in config order, so when the cap is hit
 later sections may be unsearchable (the only signal is a warning in the log on each rescan).
-A file the server cannot read is still listed and found; its download returns 404. Search
+A file the server cannot read is hidden from listings and `SHA256SUMS` as soon as the
+background hasher fails to open or read it, and from search after the next rescan. It
+reappears once it is readable again (each rescan re-checks it). Right after a restart it may
+be listed until the hasher's first attempt; a download of it returns 404. Search
 queries are not logged by SafeFTP unless you set `log.queries: true` (a reverse proxy may
 log them, see the threat model).
 
@@ -142,7 +277,8 @@ signing:
 ```
 
 The key must exist and be readable at startup, or the server refuses to start. Make it
-readable only by the service user (mode `0400`). Without `public_key`, the key is
+readable only by the service user (mode `0400`; with compose, `chown 65532:65532` on the
+host too, see Deploy with Docker Compose). Without `public_key`, the key is
 derived and logged at startup; if you set it, it must match `key_file`. The public key
 is shown in the footer only when `signing.public_key` is set. Without `key_file` there is
 no `.minisig` route.
@@ -159,17 +295,18 @@ the cache. Output is one line per difference, then a summary:
 - `GONE`: in the cache, no longer on disk;
 - `UNREADABLE`: could not be opened or changed while being read.
 
-Exit codes: without `-update` it exits `1` on any `MISMATCH` (and on a config or cache
-error), otherwise `0`. `UNREADABLE` files (including read errors from a failing disk) are
-counted in the summary but do not change the exit code. With `-update` it exits `0` even
-when there are mismatches: it rewrites the cache and prints a warning on stderr for each
+Exit codes: `0` clean; `1` on any `MISMATCH` or on a config or cache error; `2` when
+files were `UNREADABLE` (including read errors from a failing disk) and there was no
+`MISMATCH` (`1` wins), when `-update` is refused because a server holds the cache lock, or
+on a usage error. With `-update` it exits `0` even
+when there are mismatches or unreadable files, unless the lock is refused or an error occurs: it rewrites the cache and prints a warning on stderr for each
 `MISMATCH` baseline it overwrites. If the walk was incomplete (an unreadable subtree),
 `GONE` lines are marked as unreliable and nothing is pruned. Run `-update` only with the
 server stopped, because both use the same cache file, and never use it for alerting. A
 weekly read-only cron job is enough:
 
 ```sh
-0 3 * * 0  docker compose run --rm safeftp verify -config /etc/safeftp/config.yaml || echo "safeftp: hash mismatch" | mail -s safeftp root
+0 3 * * 0  cd /path/to/compose-dir && docker compose run --rm safeftp verify -config /etc/safeftp/config.yaml || echo "safeftp verify failed (exit 1: mismatch or error, exit 2: unreadable files or usage error)" | mail -s "safeftp verify failed" root
 ```
 
 ## Security model

@@ -53,6 +53,9 @@ type HasherOptions struct {
 	CheckpointEvery int64
 	// CheckpointDir holds <sha256(key)>.ckpt files. Empty disables checkpoints.
 	CheckpointDir string
+	// OnDrained, if set, runs (on a worker goroutine) each time the queue
+	// drains and the last worker exits, unless the hasher is stopping.
+	OnDrained func()
 
 	// Wall is the wall clock used by the racy-clean guard (default
 	// time.Now). Tests inject a later clock so freshly written files hash.
@@ -89,6 +92,8 @@ type Hasher struct {
 	stopped    bool
 	idle       chan struct{}
 	lastSave   time.Time
+
+	beforeCkptRemove func(name string) // test seam, see PruneCheckpoints
 }
 
 // NewHasher returns an idle Hasher.
@@ -221,10 +226,15 @@ func (h *Hasher) worker() {
 				continue
 			}
 			h.active--
-			if h.active == 0 {
+			drained := h.active == 0
+			if drained {
 				close(h.idle)
 			}
+			stopping := h.ctx.Err() != nil
 			h.mu.Unlock()
+			if drained && !stopping && h.o.OnDrained != nil {
+				h.o.OnDrained()
+			}
 			return
 		}
 		j := h.queue[0]

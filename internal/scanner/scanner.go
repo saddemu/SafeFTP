@@ -179,6 +179,16 @@ func (s *Scanner) integrate(w walked) []search.Doc {
 	}
 	if w.complete {
 		s.prune(present, perSource)
+		s.opt.Hasher.PruneUnreadable(present)
+		// Like prune, never act on a source that walked empty (unmounted, or
+		// its mount not ready): a checkpoint is the resume point of a huge
+		// hash. Checkpoint names are sha256(key), so this cannot be done per
+		// source: any empty source defers all checkpoint pruning. Unreadable
+		// marks need no such guard: they are memory only and a lost mark just
+		// costs one reopen per file.
+		if !s.anySourceEmpty(perSource) {
+			s.opt.Hasher.PruneCheckpoints(present)
+		}
 		s.prev = next
 	} else {
 		// An incomplete walk (over the cap, or an unreadable subtree such as
@@ -218,6 +228,18 @@ func (s *Scanner) integrate(w walked) []search.Doc {
 		}
 	}
 	return docs
+}
+
+// anySourceEmpty reports whether a configured source walked zero eligible files.
+func (s *Scanner) anySourceEmpty(perSource map[string]int) bool {
+	for _, sec := range s.res.Sections() {
+		for _, src := range s.res.Sources(sec) {
+			if perSource[sec+"/"+src] == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // prune deletes cache keys that were not seen by a complete walk. Keys of a

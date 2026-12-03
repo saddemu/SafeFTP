@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"os"
+	"runtime"
 
 	"github.com/saddemu/safeftp/internal/minisign"
 )
@@ -15,6 +16,8 @@ type SigningKey struct {
 	Private *minisign.PrivateKey // nil when only public_key is configured
 	Public  minisign.PublicKey
 	Derived bool // Public was derived from key_file (public_key unset)
+	// Warnings are non-fatal findings, without paths or key bytes.
+	Warnings []string
 }
 
 // CheckSigning performs the I/O part of the signing validation: it reads and
@@ -35,9 +38,11 @@ func CheckSigning(c *Config) (*SigningKey, error) {
 		if pub == nil {
 			return nil, nil
 		}
-		return &SigningKey{Public: *pub}, nil
+		return &SigningKey{Public: *pub, Warnings: []string{
+			"signing.public_key is set without signing.key_file: the server serves no SHA256SUMS.minisig",
+		}}, nil
 	}
-	b, err := readKeyFile(c.Signing.KeyFile)
+	b, mode, err := readKeyFile(c.Signing.KeyFile)
 	defer clear(b)
 	if err != nil {
 		return nil, errors.New("signing.key_file does not exist or is not readable")
@@ -53,23 +58,31 @@ func CheckSigning(c *Config) (*SigningKey, error) {
 	if pub != nil && (pub.ID != derived.ID || pub.String() != derived.String()) {
 		return nil, errors.New("signing.public_key does not match signing.key_file")
 	}
-	return &SigningKey{Private: &priv, Public: derived, Derived: pub == nil}, nil
+	k := &SigningKey{Private: &priv, Public: derived, Derived: pub == nil}
+	if runtime.GOOS != "windows" && mode&0o077 != 0 {
+		k.Warnings = append(k.Warnings, "signing.key_file is readable by group or others; chmod 0400")
+	}
+	return k, nil
 }
 
-func readKeyFile(path string) ([]byte, error) {
+func readKeyFile(path string) ([]byte, os.FileMode, error) {
 	f, err := os.Open(path) //nolint:gosec // path comes from the operator's config
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
 	b := make([]byte, maxKeyFileBytes+1)
 	n, err := f.Read(b)
 	if err != nil && n == 0 {
-		return nil, err
+		return nil, 0, err
 	}
 	if n > maxKeyFileBytes {
 		clear(b)
-		return nil, errors.New("too large")
+		return nil, 0, errors.New("too large")
 	}
-	return b[:n], nil
+	return b[:n], fi.Mode().Perm(), nil
 }

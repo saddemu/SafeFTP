@@ -14,8 +14,8 @@ func TestRunVersion(t *testing.T) {
 	if code := run([]string{"version"}, &out, &errb); code != 0 {
 		t.Fatalf("code = %d, want 0", code)
 	}
-	if got, want := out.String(), "safeftp dev\n"; got != want {
-		t.Fatalf("stdout = %q, want %q", got, want)
+	if got := out.String(); !strings.HasPrefix(got, "safeftp dev\n") || got != versionText() {
+		t.Fatalf("stdout = %q, want versionText() starting with %q", got, "safeftp dev\n")
 	}
 }
 

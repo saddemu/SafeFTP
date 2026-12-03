@@ -113,3 +113,71 @@ func TestCacheDirWritable(t *testing.T) {
 		}
 	})
 }
+
+func cacheInSourceConfig(src, cache string) *Config {
+	c := validConfig()
+	c.Sections = []Section{{Name: "docs", Sources: []Source{{Name: "main", Path: src}}}}
+	c.CacheDir = cache
+	return c
+}
+
+func TestCacheDirInsideSourceRejected(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "data")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(src, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name, cache string
+		reject      bool
+	}{
+		{"same dir", src, true},
+		{"existing child", filepath.Join(src, "cache"), true},
+		{"missing nested child", filepath.Join(src, "a", "b", "cache"), true},
+		{"sibling with shared prefix", filepath.Join(root, "data-cache"), false},
+		{"outside", filepath.Join(root, "cache"), false},
+	}
+	if runtime.GOOS != "windows" {
+		cases = append(cases,
+			struct {
+				name, cache string
+				reject      bool
+			}{"via symlink", filepath.Join(link, "cache"), true})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckCacheDir(cacheInSourceConfig(src, tc.cache))
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "cache_dir") || !strings.Contains(err.Error(), "source") ||
+					strings.Contains(err.Error(), root) {
+					t.Fatalf("err = %v, want a path-free cache_dir inside source error", err)
+				}
+				if _, statErr := os.Stat(filepath.Join(src, "a")); statErr == nil {
+					t.Fatal("rejected cache_dir was created inside the source")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestCacheDirContainsSourceAllowed(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "cache", "data")
+	if err := os.MkdirAll(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The cache holds the source, not the reverse: nothing of the cache is served.
+	if err := CheckCacheDir(cacheInSourceConfig(src, filepath.Join(root, "cache"))); err != nil {
+		t.Fatal(err)
+	}
+}

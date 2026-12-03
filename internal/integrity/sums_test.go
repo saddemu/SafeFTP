@@ -272,3 +272,22 @@ func TestSumsFollowedSymlink(t *testing.T) {
 		t.Fatalf("got %q complete=%v missing=%d, want %q", r.Body, r.Complete, r.Missing, want)
 	}
 }
+
+func TestSumsMissingJobs(t *testing.T) {
+	f := newHFix(t)
+	if err := os.Mkdir(filepath.Join(f.src, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.write("sub/a", []byte("a"))
+	f.write("sub/b", []byte("b"))
+	f.write("sub/.hid", []byte("h"))
+	h := hashAll(t, f, "sub/a")
+	r, err := BuildSums(f.res, f.cache, h, "pub", "src", []string{"sub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Job{{Section: "pub", Source: "src", Rel: "sub/b"}}
+	if r.Complete || r.Missing != 1 || len(r.MissingJobs) != 1 || r.MissingJobs[0] != want[0] {
+		t.Fatalf("complete=%v missing=%d jobs=%v, want %v", r.Complete, r.Missing, r.MissingJobs, want)
+	}
+}

@@ -1,5 +1,6 @@
 # SafeFTP example configuration. Copy to config.yaml and adjust.
 # Unknown keys are an error. Only site_name, base_url and sections are required.
+# Running in a container? Start from examples/config.container.yaml (see compose.yaml).
 
 site_name: "Example Files"
 
@@ -16,6 +17,7 @@ timezone: UTC
 # Each section is a top-level folder in the URL space; each source is a
 # directory mounted below it. Names match ^[a-z0-9][a-z0-9_-]{0,63}$.
 # Mount sources read-only: a writable root logs a warning (exit with strict: true).
+# In compose, mount data as /srv/iso:/data/iso:ro and point paths at /data/...
 sections:
   - name: iso
     sources:

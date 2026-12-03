@@ -25,13 +25,16 @@ import (
 
 const (
 	defaultConfigPath = "/etc/safeftp/config.yaml"
-	shutdownGrace     = 30 * time.Second
 	hasherStopGrace   = 10 * time.Second
 
 	// bytesPerMB converts hash.max_mb_per_s and hash.busy_mb_per_s: 1 MB is
 	// 1,000,000 bytes (decimal, like disk and network rates), not 1 MiB.
 	bytesPerMB = 1_000_000
 )
+
+// shutdownGrace bounds both the HTTP drain and the wait for the scanner. It
+// is a variable only so tests can shorten it.
+var shutdownGrace = 30 * time.Second
 
 // Test-only seams; both are unset in production.
 var (
@@ -51,6 +54,12 @@ func parseLevel(s string) slog.Level {
 		return slog.LevelInfo
 	}
 }
+
+// serveLockedMsg is what serve says: the holder is another server or a
+// running `verify -update`.
+const serveLockedMsg = "cache in use (another server or verify -update); stop it first"
+
+const cacheLockedMsg = "cache in use by a running server; stop it first"
 
 // runServe loads the configuration and serves until ctx is cancelled.
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -81,9 +90,25 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err := config.CheckCacheDir(cfg); err != nil {
 		return fail(err)
 	}
+	// Held for the whole run: verify -update takes the same lock and refuses
+	// while a server is up. Registered first, so released last.
+	unlock, err := integrity.LockCacheDir(cfg.CacheDir)
+	if err != nil {
+		if errors.Is(err, integrity.ErrCacheLocked) {
+			return fail(errors.New(serveLockedMsg))
+		}
+		return fail(err)
+	}
+	defer unlock()
+	integrity.HousekeepCacheDir(cfg.CacheDir, time.Now(), logger)
 	signing, err := config.CheckSigning(cfg)
 	if err != nil {
 		return fail(err)
+	}
+	if signing != nil {
+		for _, w := range signing.Warnings {
+			logger.Warn(w)
+		}
 	}
 	var signKey *minisign.PrivateKey
 	if signing != nil {
@@ -99,7 +124,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return fail(err)
 	}
-	defer func() { _ = res.Close() }()
+	// scannerStuck is set when the scanner outlives shutdownGrace: a thread
+	// blocked in a syscall cannot be interrupted, and closing the roots under
+	// it is not safe.
+	var scannerStuck bool
+	defer func() {
+		if !scannerStuck {
+			_ = res.Close()
+		}
+	}()
 
 	assets, err := web.LoadAssets(webdist.Dist, "dist")
 	if err != nil {
@@ -111,13 +144,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return fail(err)
 	}
 	downloads := server.NewDownloadLimiter(cfg.Limits.DownloadsPerIP, cfg.Limits.DownloadsTotal)
-	hasher := integrity.NewHasher(res, cache, integrity.HasherOptions{
+	var hasher *integrity.Hasher
+	hasher = integrity.NewHasher(res, cache, integrity.HasherOptions{
 		Workers:         cfg.Hash.Workers,
 		MaxBytesPerSec:  int64(cfg.Hash.MaxMBPerS) * bytesPerMB,
 		BusyBytesPerSec: int64(cfg.Hash.BusyMBPerS) * bytesPerMB,
 		Busy:            busyFunc(downloads),
 		CheckpointDir:   filepath.Join(cfg.CacheDir, "checkpoints"),
+		OnDrained: func() {
+			integrity.HousekeepCacheDir(cfg.CacheDir, time.Now(), logger)
+			hasher.CleanCheckpointTemps(false)
+		},
 	}, logger)
+	hasher.CleanCheckpointTemps(true)
 	// Shutdown order: this defer runs after the scanner's (LIFO) and before
 	// the roots are closed. Stop persists the checkpoints of running hashes
 	// and saves the cache.
@@ -179,7 +218,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}()
 	defer func() {
 		stopScan()
-		<-scanDone
+		t := time.NewTimer(shutdownGrace)
+		defer t.Stop()
+		select {
+		case <-scanDone:
+		case <-t.C:
+			scannerStuck = true
+			logger.Error("scanner did not stop; exiting without closing roots")
+		}
 	}()
 
 	errCh := make(chan error, 1)

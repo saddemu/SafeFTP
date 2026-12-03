@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // CheckFilesystem verifies each source is an existing directory. A writable
@@ -35,10 +37,14 @@ func CheckFilesystem(c *Config) (warnings []string, err error) {
 	return warnings, errors.Join(errs...)
 }
 
-// CheckCacheDir verifies cache_dir exists (creating it 0700 if missing) and
+// CheckCacheDir first rejects a cache_dir inside (or equal to) any source:
+// the cache would then be served. It verifies cache_dir exists (creating it 0700 if missing) and
 // is writable, by creating and removing a temp file. Messages never include
 // the path.
 func CheckCacheDir(c *Config) error {
+	if cacheInsideSource(c) {
+		return errors.New("cache_dir must not be inside a source")
+	}
 	if err := os.MkdirAll(c.CacheDir, 0o700); err != nil {
 		return errors.New("cache_dir cannot be created or is not a directory")
 	}
@@ -52,4 +58,43 @@ func CheckCacheDir(c *Config) error {
 		return errors.New("cache_dir is not writable")
 	}
 	return nil
+}
+
+// cacheInsideSource reports whether cache_dir is a source or below one, after
+// resolving symlinks. A cache_dir that does not exist yet is resolved through
+// its nearest existing ancestor, so nothing is created before the check.
+func cacheInsideSource(c *Config) bool {
+	cache := resolveExisting(c.CacheDir)
+	for _, s := range c.Sections {
+		for _, src := range s.Sources {
+			root := resolveExisting(src.Path)
+			if cache == root || strings.HasPrefix(cache, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveExisting returns the absolute path with symlinks resolved as far as
+// it exists; the missing tail is appended unchanged.
+func resolveExisting(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	var tail []string
+	for cur := p; ; {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

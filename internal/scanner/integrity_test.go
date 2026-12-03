@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -239,6 +241,38 @@ func TestScannerUnreadableHiddenAndRestored(t *testing.T) {
 	}
 }
 
+func TestScannerPrunesUnreadableMarksOfGoneFiles(t *testing.T) {
+	f := newIFix(t)
+	write(t, filepath.Join(f.src, "keep.txt"), "k")
+	write(t, filepath.Join(f.src, "zz.txt"), "z") // keeps the capped walk truncated
+	p := filepath.Join(f.src, "secret.txt")
+	write(t, p, "s")
+	f.scan()
+	f.scan() // records the ctimes
+	f.chmod(p, 0)
+	if fh, err := os.Open(p); err == nil {
+		_ = fh.Close()
+		t.Skip("file stays readable (root?)")
+	}
+	f.scan()
+	if !f.hasher.Unreadable("iso/s0/secret.txt") {
+		t.Fatal("hasher did not mark the file unreadable")
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	f.sc.maxFiles = 1 // incomplete walk: absence is unproven
+	f.scan()
+	if !f.hasher.Unreadable("iso/s0/secret.txt") {
+		t.Fatal("an incomplete walk pruned the mark")
+	}
+	f.sc.maxFiles = maxFiles
+	f.scan()
+	if f.hasher.Unreadable("iso/s0/secret.txt") {
+		t.Fatal("mark of a vanished file kept after a complete walk")
+	}
+}
+
 func TestScannerKeepsHashesOfEmptySource(t *testing.T) {
 	f := newIFix(t)
 	write(t, filepath.Join(f.src, "a.txt"), "a")
@@ -359,5 +393,68 @@ func TestScannerRacyFileCachedOnLaterScan(t *testing.T) {
 	f.scan()
 	if got, want := f.cache.Keys(), []string{"iso/s0/a.txt"}; !slices.Equal(got, want) {
 		t.Fatalf("keys after the clock advanced = %v, want %v", got, want)
+	}
+}
+
+func ckptFile(dir, key string) string {
+	s := sha256.Sum256([]byte(key))
+	return filepath.Join(dir, hex.EncodeToString(s[:])+".ckpt")
+}
+
+// Orphan checkpoints go only after a complete walk, and only for keys the
+// walk did not see.
+func TestScannerPrunesOrphanCheckpoints(t *testing.T) {
+	ckdir := filepath.Join(t.TempDir(), "checkpoints")
+	f := newIFixOpts(t, integrity.HasherOptions{CheckpointDir: ckdir})
+	write(t, filepath.Join(f.src, "a.txt"), "a")
+	write(t, filepath.Join(f.src, "zz.txt"), "z")
+	f.scan()
+	f.scan() // both files are cached and recorded: a later scan does not rehash them
+	if err := os.MkdirAll(ckdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orphan, seen := ckptFile(ckdir, "iso/s0/gone.bin"), ckptFile(ckdir, "iso/s0/a.txt")
+	write(t, orphan, "{}")
+	write(t, seen, "{}")
+	f.sc.maxFiles = 1 // incomplete walk
+	f.scan()
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("incomplete walk removed an orphan checkpoint: %v", err)
+	}
+	f.sc.maxFiles = maxFiles
+	f.scan()
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan checkpoint kept after a complete walk: %v", err)
+	}
+	if _, err := os.Stat(seen); err != nil {
+		t.Fatalf("checkpoint of a present key removed: %v", err)
+	}
+}
+
+// A source that walked empty (unmounted, mount not ready) keeps every
+// checkpoint: they are named by sha256(key), so they cannot be told apart
+// per source.
+func TestScannerKeepsCheckpointsWhileASourceIsEmpty(t *testing.T) {
+	ckdir := filepath.Join(t.TempDir(), "checkpoints")
+	f := newIFixOpts(t, integrity.HasherOptions{CheckpointDir: ckdir})
+	write(t, filepath.Join(f.src, "a.txt"), "a")
+	f.scan()
+	f.scan()
+	if err := os.MkdirAll(ckdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	big := ckptFile(ckdir, "iso/s0/big.bin")
+	write(t, big, "{}")
+	if err := os.Remove(filepath.Join(f.src, "a.txt")); err != nil { // the source now walks empty
+		t.Fatal(err)
+	}
+	f.scan()
+	if _, err := os.Stat(big); err != nil {
+		t.Fatalf("checkpoint removed while the source was empty: %v", err)
+	}
+	write(t, filepath.Join(f.src, "b.txt"), "b") // back, with files: pruning resumes
+	f.scan()
+	if _, err := os.Stat(big); !os.IsNotExist(err) {
+		t.Fatalf("orphan checkpoint kept once every source has files: %v", err)
 	}
 }

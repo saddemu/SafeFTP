@@ -1,0 +1,163 @@
+# SafeFTP behind a host nginx. Drop this into /etc/nginx/conf.d/ (or include it
+# from the http {} block); it contains http-level directives (upstream,
+# log_format) plus the two server blocks for files.example.com.
+#
+# Design rules this file implements:
+#   * HSTS comes from the app (set `hsts: true` in config.yaml). Do NOT add
+#     Strict-Transport-Security here: it would be sent twice.
+#   * nginx must stream, never spool: a 50 GB ISO must not touch nginx's disk.
+#     Hence proxy_buffering off, proxy_request_buffering off and
+#     proxy_max_temp_file_size 0, and no gzip for files (the app compresses
+#     its own HTML and never compresses downloads).
+#   * X-Forwarded-For is OVERWRITTEN with $remote_addr, never appended, and the
+#     app only trusts this proxy's address (trusted_proxies in config.yaml:
+#     the compose gateway 172.30.53.1/32 when nginx runs on the host).
+#   * Only GET and HEAD are served; the app also answers 405 to the rest.
+#   * Search terms must not be written to disk: the search routes use a log
+#     format that records $uri (no query string), see safeftp_nosearch below.
+
+upstream safeftp {
+    server 127.0.0.1:5803;
+    keepalive 16;
+}
+
+# Search-safe access log format (R14): $uri has no query string, so a search
+# term (?q=...) is never logged. Do not use $request or $request_uri here.
+log_format safeftp_nosearch '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent';
+
+# Optional rate limiting, per client /48 for IPv6 (commented out; tune first).
+# IPv6 clients are keyed by their first three groups; IPv4 and compressed
+# IPv6 spellings fall back to the whole address, so refine the map if needed.
+# map $remote_addr $safeftp_rl_key {
+#     ~^(?<net48>[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9a-fA-F]+): $net48;
+#     default                                             $remote_addr;
+# }
+# limit_req_zone $safeftp_rl_key zone=safeftp_req:10m rate=20r/s;
+# limit_req_status 429;
+# ... then, inside the 443 server block:   limit_req zone=safeftp_req burst=40 nodelay;
+
+# Port 80: redirect everything to HTTPS. The redirect target contains the query
+# string, so this server also uses the search-safe log format. The target name
+# is a literal on purpose (arbitrary Host headers are not echoed back):
+# CHANGE files.example.com to your own name here and in server_name below.
+#
+# ACME http-01 (certbot webroot, acme.sh): the redirect is inside `location /`
+# so that an exact/prefix location can take precedence. A server-level
+# `return 301` would run before location selection and break issuance and
+# renewal. Uncomment the ^~ location when you use http-01:
+server {
+    listen 80;
+    listen [::]:80;
+    server_name files.example.com;
+
+    access_log /var/log/nginx/safeftp.redirect.log safeftp_nosearch;
+
+    # location ^~ /.well-known/acme-challenge/ {
+    #     root /var/www/acme;
+    # }
+
+    location / {
+        return 301 https://files.example.com$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    # HTTP/3 (needs nginx built with QUIC, and UDP 443 open in the firewall):
+    # listen 443 quic reuseport;
+    # listen [::]:443 quic reuseport;
+    # http3 on;
+    # add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    server_name files.example.com;
+
+    # Certificates (e.g. from certbot / acme.sh).
+    ssl_certificate     /etc/ssl/certs/files.example.com.pem;
+    ssl_certificate_key /etc/ssl/private/files.example.com.key;
+
+    # Modern TLS only.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    # OCSP stapling (enable with a real CA-issued certificate):
+    # ssl_stapling on;
+    # ssl_stapling_verify on;
+
+    # No HSTS here: the app sends it (hsts: true).
+
+    # Default log for the whole server (including nginx-generated 400/414/405
+    # answers and rejected POSTs, which never reach a location): search-safe,
+    # path only. Full request lines ("combined") are used ONLY inside
+    # `location /` below, never for search routes or server-level errors.
+    # Note: nginx's error_log can quote the request line (including ?q=...)
+    # when an upstream error occurs; keep error_log at "error" or above and
+    # restrict access to the log files if search privacy matters to you.
+    access_log /var/log/nginx/safeftp.access.log safeftp_nosearch;
+
+    # Files: never compress (the app compresses HTML itself, only >= 1 KiB).
+    gzip off;
+
+    # Streaming: no response/request buffering and no temp files.
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_max_temp_file_size 0;
+
+    # Large, slow transfers: no short timeouts. proxy_connect_timeout stays
+    # short so a dead app fails fast; proxy_read_timeout is explicit because
+    # nginx's 60 s default would cut a stalled-but-alive download.
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+    send_timeout 1h;
+
+    # HTTP/1.1 upstream with a keepalive pool (see `upstream` above).
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+
+    proxy_set_header Host $host;
+    # OVERWRITE (not $proxy_add_x_forwarded_for): the client cannot inject IPs.
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # Range and If-Range are passed through to the app unchanged (nginx's
+    # default); do not set proxy_set_header Range/If-Range here.
+
+    # Read-only server: anything but GET/HEAD is answered by nginx itself.
+    # limit_except alone would answer 403; the `if` makes it an honest 405.
+    if ($request_method !~ ^(GET|HEAD)$) {
+        return 405;
+    }
+    # add_header is not allowed inside a server-level `if`, so the 405 is
+    # re-served by a named location that adds the Allow header.
+    error_page 405 @method_not_allowed;
+    location @method_not_allowed {
+        add_header Allow "GET, HEAD" always;
+        return 405;
+    }
+
+    # Search routes: log path only (R14). Alternative: `access_log off;`.
+    location ~ ^/-/(api/)?search {
+        access_log /var/log/nginx/safeftp.access.log safeftp_nosearch;
+        # access_log off;
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://safeftp;
+    }
+
+    location / {
+        access_log /var/log/nginx/safeftp.access.log combined;
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://safeftp;
+    }
+
+    # Cloudflare in front of nginx (commented). Only enable this when nginx is
+    # reachable ONLY from Cloudflare's published ranges (firewall them!);
+    # otherwise anyone can forge CF-Connecting-IP and impersonate any client.
+    # Add one set_real_ip_from line per range from
+    # https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6
+    # set_real_ip_from 192.0.2.0/24;      # placeholder: replace with CF ranges
+    # real_ip_header CF-Connecting-IP;
+    # real_ip_recursive off;
+}

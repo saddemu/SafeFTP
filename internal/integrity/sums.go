@@ -18,6 +18,8 @@ type SumsResult struct {
 	// be served.
 	Complete bool
 	Missing  int
+	// MissingJobs names those files, so a caller can enqueue them.
+	MissingJobs []Job
 }
 
 // BuildSums renders the GNU-format SHA256SUMS of the files directly inside
@@ -81,6 +83,7 @@ func BuildSums(res *resolve.Resolver, c *Cache, h *Hasher, section, source strin
 		if !ok {
 			res0.Complete = false
 			res0.Missing++
+			res0.MissingJobs = append(res0.MissingJobs, Job{Section: section, Source: source, Rel: strings.TrimPrefix(prefix+name, section+"/"+source+"/")})
 			continue
 		}
 		body.WriteString(sumsLine(e, name))

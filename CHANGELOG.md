@@ -65,9 +65,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unreadable files are hidden from listings, search and `SHA256SUMS` (threat-model R13 resolved).
 - e2e and integration proof: SUMS, Range-resumed download, `Repr-Digest` and `sha256sum -c`;
   CI job `minisign` checks served signatures with the real minisign.
+- Container (M6): multi-stage `Dockerfile` (digest-pinned bases, Go cross-compiled so no
+  emulation is needed, distroless `static-debian12:nonroot`, uid 65532) shipping the binary and an
+  empty `/var/cache/safeftp` owned by 65532; hardened `compose.yaml` (read-only root, all
+  capabilities dropped, `:ro` data, cache volume, limits, `stop_grace_period: 75s`, fixed subnet
+  `172.30.53.0/24`, loopback-only port, healthcheck) and `examples/config.container.yaml`.
+- `examples/nginx.conf.example`: TLS, streaming without spooling, Range, GET/HEAD only,
+  `X-Forwarded-For` overwrite, search-safe access log (R14), explicit upstream timeouts (a loose bound only for R11: the app's own deadline is primary), optional
+  `limit_req` (R10) and Cloudflare blocks.
+- `make lint-docker image image-check image-repro`, `scripts/compose-smoke.sh` and
+  `scripts/nginx-check.sh`, run by the CI job `container` together with Trivy scans.
+- Release workflow for tags `v*`: verify job, then owner approval (`release` environment),
+  multi-arch (`linux/amd64`, `linux/arm64`) push to `ghcr.io/saddemu/safeftp`, only if the
+  rebuild reproduces the verified digest; cosign keyless signatures, per-platform SPDX SBOM
+  attestations and build provenance. README documents deployment, nginx, verification and upgrading.
+- `safeftp verify` exits `2` for unreadable files (without a mismatch), a refused cache lock
+  and usage errors.
 
 ### Changed
 
+- Hasher checkpoints are kept at startup and pruned only after a walk in which no source was empty,
+  so a container restarted before its bind mount is ready does not lose resumable work.
 - Generic error pages are precompressed per language at startup instead of per request.
 - `http.TimeoutHandler` is replaced by a context deadline (`handler_timeout`) checked
   cooperatively by the listing code; a deadline or cancellation gives the generic 503.
