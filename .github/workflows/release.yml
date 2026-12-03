@@ -1,0 +1,258 @@
+name: release
+
+# Publishes a signed, attested multi-arch image to GHCR. Runs only for tags `v*` pushed by the owner and
+# only after the owner approves the `release` environment. See "Releasing" in CONTRIBUTING.md.
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/saddemu/safeftp
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    env:
+      # aquasec/trivy v0.76.2 digest, identical to the one in ci.yml (see the comment there about the
+      # March 2026 Trivy compromise). Only the container image is used, never trivy-action or setup-trivy.
+      TRIVY_IMAGE: aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      CI: 'true'
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Validate tag name
+        run: |
+          set -euo pipefail
+          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ "${#GITHUB_REF_NAME}" -gt 128 ] || ! [[ "$GITHUB_REF_NAME" =~ $re ]]; then
+            echo "refusing to release: not a valid release tag" >&2
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the tagged commit to be on main
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "refusing to release: the tagged commit is not reachable from main" >&2
+            exit 1
+          fi
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            tools/golangci/go.sum
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts
+      - name: Lint and test
+        run: |
+          set -euo pipefail
+          make tools lint test
+      - name: Build release images and check them
+        # The exact release flags (pinned BuildKit, rewrite-timestamp, SOURCE_DATE_EPOCH). Each architecture is
+        # loaded and checked; the index digest is computed without pushing and handed to `publish`.
+        # Every RUN in the Dockerfile sits in a --platform=$BUILDPLATFORM stage (Go cross-compiles through
+        # TARGETOS/TARGETARCH) and the runtime stage only COPYs, so no QEMU/binfmt emulation is needed.
+        id: index
+        run: |
+          set -euo pipefail
+          epoch="$(git log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]+$ ]]
+          buildkit="$(make -s print-buildkit-image)"
+          [[ "$buildkit" =~ ^moby/buildkit@sha256:[0-9a-f]{64}$ ]]
+          builder="safeftp-release-verify"
+          trap 'docker buildx rm -f "$builder" >/dev/null 2>&1 || true' EXIT
+          docker buildx create --name "$builder" --driver docker-container --driver-opt "image=$buildkit" >/dev/null
+          for arch in amd64 arm64; do
+            docker buildx build --builder "$builder" --provenance=false --sbom=false \
+              --platform "linux/$arch" \
+              --build-arg VERSION="$GITHUB_REF_NAME" --build-arg SOURCE_DATE_EPOCH="$epoch" \
+              --output "type=docker,name=safeftp:release-$arch,rewrite-timestamp=true" .
+            bash scripts/image-check.sh "safeftp:release-$arch"
+          done
+          docker buildx build --builder "$builder" --provenance=false --sbom=false \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION="$GITHUB_REF_NAME" --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --output type=image,push=false,rewrite-timestamp=true \
+            --metadata-file "$RUNNER_TEMP/index-meta.json" .
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/index-meta.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Index digest of the verified build: $digest"
+      - name: Trivy image scan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy-image" "$RUNNER_TEMP/trivy-cache"
+          docker save safeftp:release-amd64 -o "$RUNNER_TEMP/trivy-image/image.tar"
+          docker run --rm \
+            -v "$RUNNER_TEMP/trivy-image:/image:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/cache" \
+            "$TRIVY_IMAGE" image --cache-dir /cache --input /image/image.tar \
+            --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+
+  publish:
+    name: publish
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Manual approval by the owner: the `release` environment requires a reviewer (see CONTRIBUTING.md).
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Validate tag name and prepare
+        run: |
+          set -euo pipefail
+          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ "${#GITHUB_REF_NAME}" -gt 128 ] || ! [[ "$GITHUB_REF_NAME" =~ $re ]]; then
+            echo "refusing to release: not a valid release tag" >&2
+            exit 1
+          fi
+          # `latest` only for final releases: a tag with a `-` suffix is a prerelease.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            echo "TAG_LATEST=false" >> "$GITHUB_ENV"
+          else
+            echo "TAG_LATEST=true" >> "$GITHUB_ENV"
+          fi
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cosign and syft
+        run: |
+          set -euo pipefail
+          bash scripts/release-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push multi-arch image
+        id: build
+        # Same pinned BuildKit and rewrite-timestamp as `make image-repro`. The image is first built without
+        # pushing and its index digest must equal the one `verify` checked and scanned; only then is it pushed.
+        # No QEMU/binfmt: all RUN steps execute on the build platform (see the verify job).
+        env:
+          VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          epoch="$(git log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]+$ ]]
+          buildkit="$(make -s print-buildkit-image)"
+          [[ "$buildkit" =~ ^moby/buildkit@sha256:[0-9a-f]{64}$ ]]
+          builder="safeftp-release"
+          docker buildx create --name "$builder" --driver docker-container --driver-opt "image=$buildkit" >/dev/null
+          tags=(-t "$IMAGE:$GITHUB_REF_NAME")
+          if [ "$TAG_LATEST" = "true" ]; then
+            tags+=(-t "$IMAGE:latest")
+          fi
+          build() { # push=true|false, metadata file
+            docker buildx build --builder "$builder" --provenance=false --sbom=false \
+              --platform linux/amd64,linux/arm64 \
+              --build-arg VERSION="$GITHUB_REF_NAME" --build-arg SOURCE_DATE_EPOCH="$epoch" \
+              "${tags[@]}" \
+              --output "type=image,push=$1,rewrite-timestamp=true" \
+              --metadata-file "$2" .
+          }
+          build false "$RUNNER_TEMP/meta-dry.json"
+          dry="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/meta-dry.json")"
+          [[ "$dry" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [ "$dry" != "$VERIFIED_DIGEST" ]; then
+            echo "refusing to push: index digest $dry differs from the verified $VERIFIED_DIGEST" >&2
+            exit 1
+          fi
+          build true "$RUNNER_TEMP/meta.json"
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/meta.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [ "$digest" != "$VERIFIED_DIGEST" ]; then
+            echo "pushed digest $digest differs from the verified $VERIFIED_DIGEST" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          # Per-platform manifest digests, for the per-platform SBOM attestations.
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" > "$RUNNER_TEMP/index.json"
+          for arch in amd64 arm64; do
+            pd="$(jq -er --arg a "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a)] | if length == 1 then .[0].digest else error("platform not unique") end' "$RUNNER_TEMP/index.json")"
+            [[ "$pd" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "digest_$arch=$pd" >> "$GITHUB_OUTPUT"
+            echo "Platform digest linux/$arch: $pd"
+          done
+          echo "Published $IMAGE@$digest"
+      - name: Sign the image and its platform manifests (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --recursive "$IMAGE@$DIGEST"
+      - name: Generate SBOMs
+        env:
+          DIGEST_AMD64: ${{ steps.build.outputs.digest_amd64 }}
+          DIGEST_ARM64: ${{ steps.build.outputs.digest_arm64 }}
+        run: |
+          set -euo pipefail
+          syft --platform linux/amd64 "$IMAGE@$DIGEST_AMD64" -o "spdx-json=$RUNNER_TEMP/sbom-amd64.spdx.json"
+          syft --platform linux/arm64 "$IMAGE@$DIGEST_ARM64" -o "spdx-json=$RUNNER_TEMP/sbom-arm64.spdx.json"
+      - name: Attest SBOM (linux/amd64)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest_amd64 }}
+          sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json
+          push-to-registry: true
+      - name: Attest SBOM (linux/arm64)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest_arm64 }}
+          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json
+          push-to-registry: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # The storage record would need the extra `artifact-metadata: write` permission.
+          create-storage-record: false
+      - name: Clean up
+        if: always()
+        run: |
+          set -u
+          docker logout ghcr.io || true
+          docker buildx rm -f safeftp-release >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP"/meta*.json "$RUNNER_TEMP"/index.json "$RUNNER_TEMP"/sbom-*.spdx.json
