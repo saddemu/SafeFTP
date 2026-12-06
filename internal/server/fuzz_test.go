@@ -77,6 +77,7 @@ var seedRanges = []string{
 	many("0 -0", 150), many("+0-+0", 150), many("0-\t0", 150), many("0-0", 120) + ",99999-x",
 	many("0-0", 9), "bytes=0 - 9, 20 - 29",
 	"bytes=-0", "bytes=+0-+9", "bytes=-+5", "bytes=0-1,\r3-4",
+	"bytes=0-0,-1",
 }
 
 // FuzzRangesAcceptable is differential: whenever the guard accepts a

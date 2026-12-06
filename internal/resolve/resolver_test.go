@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/saddemu/safeftp/internal/config"
 )
 
@@ -777,5 +780,27 @@ func TestNewAcceptsFoldSoundPatterns(t *testing.T) {
 			continue
 		}
 		_ = r.Close()
+	}
+}
+
+// TestFoldNameASCIIFastPath: the ASCII fast path gives exactly the full
+// fold + NFC result, for every ASCII string of length 1 and 2 and for
+// longer mixed strings; non-ASCII names still take the full path.
+func TestFoldNameASCIIFastPath(t *testing.T) {
+	full := func(s string) string { return norm.NFC.String(cases.Fold().String(s)) }
+	for a := range 128 {
+		if s := string(rune(a)); foldName(s) != full(s) {
+			t.Fatalf("foldName(%q) = %q, want %q", s, foldName(s), full(s))
+		}
+		for b := range 128 {
+			if s := string([]byte{byte(a), byte(b)}); foldName(s) != full(s) {
+				t.Fatalf("foldName(%q) = %q, want %q", s, foldName(s), full(s))
+			}
+		}
+	}
+	for _, s := range []string{"Thumbs.DB", "README.md", "Release-00001.ISO", "a b~c", "ſ", "KELVIN K", "Straße", "é", "ÀB"} {
+		if foldName(s) != full(s) {
+			t.Errorf("foldName(%q) = %q, want %q", s, foldName(s), full(s))
+		}
 	}
 }

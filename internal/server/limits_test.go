@@ -90,21 +90,15 @@ func TestRateLimiterPerIP(t *testing.T) {
 func TestRateLimiterEviction(t *testing.T) {
 	l, cur := newTestRL()
 	fillFull(t, l)
-	if len(l.buckets) != 65536 {
-		t.Fatalf("len = %d", len(l.buckets))
-	}
 	*cur = cur.Add(11 * time.Minute)
 	if ok, _ := l.Allow(ipN(70000)); !ok {
 		t.Fatal("new ip denied after idle")
 	}
-	if len(l.buckets) > 65536 {
-		t.Fatalf("len = %d", len(l.buckets))
+	if len(l.buckets) != 65536 {
+		t.Fatalf("len = %d, want 65536", len(l.buckets))
 	}
-	if len(l.buckets) != 1 {
-		t.Fatalf("old entries remain: len = %d", len(l.buckets))
-	}
-	if _, ok := l.buckets[ipN(0)]; ok {
-		t.Fatal("old entry survived")
+	if _, ok := l.buckets[ipN(70000)]; !ok {
+		t.Fatal("new entry missing")
 	}
 }
 
@@ -120,8 +114,50 @@ func TestRateLimiterKeepsRecentOnEviction(t *testing.T) {
 	if _, ok := l.buckets[ipN(5)]; !ok {
 		t.Fatal("recent entry evicted")
 	}
-	if len(l.buckets) != 2 {
-		t.Fatalf("len = %d, want 2", len(l.buckets))
+	if len(l.buckets) != 65536 {
+		t.Fatalf("len = %d, want 65536", len(l.buckets))
+	}
+}
+
+// TestRateLimiterFullTableAdmitsNewClient: a full table with every entry
+// active still admits a new address (R10) and stays bounded.
+func TestRateLimiterFullTableAdmitsNewClient(t *testing.T) {
+	l, _ := newTestRL()
+	l.maxEntries = 8
+	for i := range 8 {
+		if ok, _ := l.Allow(ipN(i)); !ok {
+			t.Fatalf("insert %d denied", i)
+		}
+	}
+	if ok, ra := l.Allow(ipN(100)); !ok || ra != 0 {
+		t.Fatalf("9th key: ok=%v ra=%v, want admitted", ok, ra)
+	}
+	if len(l.buckets) > 8 {
+		t.Fatalf("len = %d, want <= 8", len(l.buckets))
+	}
+	if _, ok := l.buckets[ipN(100)]; !ok {
+		t.Fatal("new key not stored")
+	}
+}
+
+// TestRateLimiterEvictsLeastRecentlySeen: with the whole table inside the
+// sample, the oldest entry is the victim.
+func TestRateLimiterEvictsLeastRecentlySeen(t *testing.T) {
+	l, cur := newTestRL()
+	l.maxEntries = 8
+	for i := range 8 {
+		l.Allow(ipN(i))
+		*cur = cur.Add(time.Second)
+	}
+	l.Allow(ipN(0)) // refresh the oldest; ipN(1) is now the stalest
+	if ok, _ := l.Allow(ipN(100)); !ok {
+		t.Fatal("denied")
+	}
+	if _, ok := l.buckets[ipN(1)]; ok {
+		t.Fatal("least recently seen entry survived")
+	}
+	if _, ok := l.buckets[ipN(0)]; !ok {
+		t.Fatal("refreshed entry evicted")
 	}
 }
 
@@ -129,35 +165,12 @@ func TestRateLimiterBoundedUnderFlood(t *testing.T) {
 	l, _ := newTestRL()
 	fillFull(t, l)
 	for i := 65536; i < 70000; i++ {
-		ok, ra := l.Allow(ipN(i))
-		if ok || ra != time.Second {
-			t.Fatalf("flood ip %d: ok=%v ra=%v", i, ok, ra)
+		if ok, _ := l.Allow(ipN(i)); !ok {
+			t.Fatalf("flood ip %d denied", i)
 		}
 	}
 	if len(l.buckets) != 65536 {
 		t.Fatalf("len = %d", len(l.buckets))
-	}
-	// Known IPs still work while full.
-	if ok, _ := l.Allow(ipN(1)); !ok {
-		t.Fatal("known ip denied while full")
-	}
-}
-
-func TestRateLimiterFloodScansOnce(t *testing.T) {
-	l, cur := newTestRL()
-	fillFull(t, l)
-	base := l.scans
-	for i := 100000; i < 110000; i++ {
-		l.Allow(ipN(i))
-	}
-	if got := l.scans - base; got != 1 {
-		t.Fatalf("scans during flood = %d, want 1", got)
-	}
-	// After the backoff window a new scan is allowed.
-	*cur = cur.Add(time.Second)
-	l.Allow(ipN(120000))
-	if got := l.scans - base; got != 2 {
-		t.Fatalf("scans after backoff = %d, want 2", got)
 	}
 }
 
@@ -297,5 +310,58 @@ func TestDownloadLimiterActive(t *testing.T) {
 	r2()
 	if got := l.Active(); got != 0 {
 		t.Fatalf("Active() = %d, want 0", got)
+	}
+}
+
+// TestDownloadLimiterIPv6Prefix48: the /64s of one IPv6 /48 share an
+// aggregate of 2 x downloads_per_ip, so one allocation cannot take the whole
+// pool (M-01). IPv4 addresses are not aggregated.
+func TestDownloadLimiterIPv6Prefix48(t *testing.T) {
+	l := NewDownloadLimiter(16, 128)
+	key := func(s string) netip.Addr { return limiterKey(netip.MustParseAddr(s)) }
+	var rel []func()
+	for i, ip := range []string{"2001:db8:7:1::1", "2001:db8:7:2::1"} {
+		for j := range 16 {
+			r, ok := l.Acquire(key(ip))
+			if !ok {
+				t.Fatalf("/64 %d acquire %d denied", i, j+1)
+			}
+			rel = append(rel, r)
+		}
+	}
+	// A third /64 in the same /48: the aggregate (32) is used up.
+	if r, ok := l.Acquire(key("2001:db8:7:3::1")); ok || r != nil {
+		t.Fatal("33rd slot in one /48 allowed")
+	}
+	if r, ok := l.Acquire(key("2001:db8:7:ffff:ffff:ffff:ffff:ffff")); ok || r != nil {
+		t.Fatal("last /64 of the /48 allowed")
+	}
+	// Another /48 is unaffected.
+	other, ok := l.Acquire(key("2001:db8:8:1::1"))
+	if !ok {
+		t.Fatal("other /48 denied")
+	}
+	other()
+	rel[0]()
+	r, ok := l.Acquire(key("2001:db8:7:3::1"))
+	if !ok {
+		t.Fatal("release did not free the /48 aggregate")
+	}
+	r()
+	for _, r := range rel[1:] {
+		r()
+	}
+	if l.total != 0 || len(l.perIP) != 0 || len(l.perPrefix) != 0 {
+		t.Fatalf("total=%d perIP=%d perPrefix=%d, want 0/0/0", l.total, len(l.perIP), len(l.perPrefix))
+	}
+
+	// IPv4: 8 addresses of one /24 each get their full 16.
+	for i := range 8 {
+		ip := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
+		for j := range 16 {
+			if _, ok := l.Acquire(ip); !ok {
+				t.Fatalf("IPv4 %v acquire %d denied", ip, j+1)
+			}
+		}
 	}
 }

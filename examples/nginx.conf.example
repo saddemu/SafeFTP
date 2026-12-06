@@ -25,6 +25,12 @@ upstream safeftp {
 # term (?q=...) is never logged. Do not use $request or $request_uri here.
 log_format safeftp_nosearch '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent';
 
+# Concurrent requests per client address (M-01). With HTTP/2 every stream
+# counts. The app allows 16 downloads per address (limits.downloads_per_ip)
+# and 32 per IPv6 /48; 32 here leaves room for page assets next to a
+# multi-connection download. Raise it together with downloads_per_ip.
+limit_conn_zone $binary_remote_addr zone=safeftp_conn:10m;
+
 # Optional rate limiting, per client /48 for IPv6 (commented out; tune first).
 # IPv6 clients are keyed by their first three groups; IPv4 and compressed
 # IPv6 spellings fall back to the whole address, so refine the map if needed.
@@ -72,6 +78,9 @@ server {
     # add_header Alt-Svc 'h3=":443"; ma=86400' always;
     server_name files.example.com;
 
+    # Keep the nginx version out of the Server header and nginx's own error pages.
+    server_tokens off;
+
     # Certificates (e.g. from certbot / acme.sh).
     ssl_certificate     /etc/ssl/certs/files.example.com.pem;
     ssl_certificate_key /etc/ssl/private/files.example.com.key;
@@ -106,13 +115,24 @@ server {
     proxy_request_buffering off;
     proxy_max_temp_file_size 0;
 
-    # Large, slow transfers: no short timeouts. proxy_connect_timeout stays
-    # short so a dead app fails fast; proxy_read_timeout is explicit because
-    # nginx's 60 s default would cut a stalled-but-alive download.
+    # Large, slow transfers. proxy_connect_timeout stays short so a dead app
+    # fails fast. proxy_read_timeout is long because nginx's 60 s default
+    # would cut a download whose upstream pauses.
+    # send_timeout is the time between two successful writes to the client,
+    # not a total: a slow but progressing download is never cut, while a
+    # client that accepts no data for 60 s is dropped, which frees its
+    # download slot in the app (M-01). Do not raise it: the app has no
+    # write timeout of its own and relies on this one. Run nginx on Linux:
+    # on BSD/macOS TCP stacks zero-window probes to a stalled client can
+    # keep re-arming the timer, so it may never fire there.
     proxy_connect_timeout 5s;
     proxy_read_timeout 1h;
     proxy_send_timeout 1h;
-    send_timeout 1h;
+    send_timeout 60s;
+
+    # See limit_conn_zone above. 429 like the app's own limits.
+    limit_conn safeftp_conn 32;
+    limit_conn_status 429;
 
     # HTTP/1.1 upstream with a keepalive pool (see `upstream` above).
     proxy_http_version 1.1;

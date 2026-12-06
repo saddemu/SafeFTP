@@ -172,22 +172,26 @@ func TestVerifyRejects(t *testing.T) {
 		name string
 		msg  []byte
 		sig  []byte
+		want string // exact error
 	}{
-		{"flipped message", flipped, sig},
-		{"flipped trusted comment", msg, join(badTC)},
-		{"wrong key id", msg, join(badID)},
-		{"legacy Ed", msg, join(legacySig)},
-		{"truncated base64", msg, join(trunc)},
-		{"empty", msg, nil},
+		{"flipped message", flipped, sig, "minisign: signature verification failed"},
+		{"flipped trusted comment", msg, join(badTC), "minisign: trusted comment verification failed"},
+		{"wrong key id", msg, join(badID), "minisign: signature was made with a different key"},
+		{"legacy Ed", msg, join(legacySig), "minisign: signature is not prehashed (ED)"},
+		{"truncated base64", msg, join(trunc), "minisign: malformed signature"},
+		{"empty", msg, nil, "minisign: malformed signature file"},
 	}
 	for _, c := range cases {
-		if _, err := Verify(pk.Public(), c.msg, c.sig); err == nil {
+		_, err := Verify(pk.Public(), c.msg, c.sig)
+		if err == nil {
 			t.Errorf("%s: accepted", c.name)
+		} else if err.Error() != c.want {
+			t.Errorf("%s: error %q, want %q", c.name, err, c.want)
 		}
 	}
 	other := newTestKey(t)
-	if _, err := Verify(other.Public(), msg, sig); err == nil {
-		t.Error("foreign key with same id accepted")
+	if _, err := Verify(other.Public(), msg, sig); err == nil || err.Error() != "minisign: signature verification failed" {
+		t.Errorf("foreign key with same id: error %v, want a verification failure", err)
 	}
 }
 

@@ -4,7 +4,9 @@
 # digest-pinned container) in front of the app container on the compose
 # network, asserting streaming behaviour (no temp-file spooling for a 50 MB
 # download, Range 206, 405 for POST, no compression of downloads, no search
-# terms in the nginx access log, X-Forwarded-For overwritten).
+# terms in the nginx access log, X-Forwarded-For overwritten), plus static
+# policy on the example (no HSTS, XFF overwritten, send_timeout <= 60s and an
+# active limit_conn).
 # Everything lives in a mktemp dir (copy of the example with the upstream
 # rewritten, self-signed cert, fixtures) and is removed by a trap; the example
 # itself is never edited. Skips without Docker unless CI=true.
@@ -12,6 +14,9 @@
 #      SAFEFTP_NGINX_EXAMPLE nginx config to test (default the shipped
 #      example; used to prove the checks can fail);
 #      SAFEFTP_SMOKE_NOBUILD=1 reuses an existing safeftp:dev image.
+# The temp copies differ from the shipped files in two ways, for the stalled
+# client check (step 12): send_timeout is STALL_TIMEOUT seconds and the app
+# allows one download per address.
 set -euo pipefail
 
 fail() { echo "nginx-check: FAIL: $*" >&2; exit 1; }
@@ -38,6 +43,9 @@ APP_IP=172.30.53.20
 NGINX_IP=172.30.53.10
 FORGED=203.0.113.9
 HOST=files.example.com
+STALL_IP=172.30.53.30
+STALL_TIMEOUT=5
+stall="safeftp-nginx-stall-$$"
 port="${SAFEFTP_NGINX_PORT:-8443}"
 proj="safeftp-nginx-$$-$(date +%s)"
 tmp="$(mktemp -d)"
@@ -46,10 +54,27 @@ dc() { docker compose -p "$proj" --project-directory "$tmp" -f "$tmp/compose.yam
 
 cleanup() {
 	set +e
+	docker rm -f "$stall" >/dev/null 2>&1
 	dc down -v --remove-orphans >/dev/null 2>&1
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# bounded SECS CMD...: runs CMD and kills it after SECS seconds (no timeout(1)
+# on macOS). The watchdog's output goes to /dev/null so a $(...) around a
+# bounded command does not wait for the watchdog's sleep.
+bounded() {
+	local secs="$1" pid dog rc=0
+	shift
+	"$@" &
+	pid=$!
+	(sleep "$secs" && kill "$pid" 2>/dev/null) >/dev/null 2>&1 &
+	dog=$!
+	wait "$pid" || rc=$?
+	kill "$dog" 2>/dev/null
+	wait "$dog" 2>/dev/null
+	return "$rc"
+}
 
 sha256_of() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
 
@@ -74,6 +99,11 @@ sed -e "s/^\([[:space:]]*server \)127\.0\.0\.1:5803;/\1$APP_IP:5803;/" \
 	-e '/^    # location \^~ \/\.well-known\/acme-challenge\//,/^    # }/ s/^    # /    /' "$example" >"$tmp/nginx.conf"
 grep -q '^    location \^~ /\.well-known/acme-challenge/ {' "$tmp/nginx.conf" || fail "example lacks the commented ACME location block"
 grep -q "server $APP_IP:5803;" "$tmp/nginx.conf" || fail "upstream rewrite failed"
+# Step 12 needs a short send_timeout (temp copy only; the static check above
+# applies to the example itself).
+sed -i.bak "s/^\([[:space:]]*send_timeout\) [^;]*;/\1 ${STALL_TIMEOUT}s;/" "$tmp/nginx.conf"
+rm -f "$tmp/nginx.conf.bak"
+grep -q "^[[:space:]]*send_timeout ${STALL_TIMEOUT}s;" "$tmp/nginx.conf" || fail "send_timeout rewrite failed"
 chmod 0644 "$tmp/nginx.conf"
 
 SSLMOUNTS=(-v "$tmp/nginx.conf:/etc/nginx/conf.d/default.conf:ro"
@@ -92,6 +122,38 @@ if grep -qi 'strict-transport-security' <<<"$active"; then fail "example must no
 # cannot tell the two apart because the app walks XFF right to left).
 grep -Fq 'proxy_set_header X-Forwarded-For $remote_addr;' <<<"$active" || fail "example must contain 'proxy_set_header X-Forwarded-For \$remote_addr;'"
 if grep -q 'proxy_add_x_forwarded_for' <<<"$active"; then fail "example must not use \$proxy_add_x_forwarded_for (append)"; fi
+# M-01: send_timeout is how long a client that accepts no data keeps its
+# download slot; every occurrence must be at most 60 s. A per-client
+# limit_conn must be active.
+nginx_seconds() {
+	local v="$1" total=0 n u
+	[[ "$v" =~ ^([0-9]+(ms|s|m|h|d|w|M|y)?)+$ ]] || return 1
+	while [[ "$v" =~ ^([0-9]+)(ms|s|m|h|d|w|M|y)?(.*)$ ]]; do
+		n=$((10#${BASH_REMATCH[1]}))
+		u="${BASH_REMATCH[2]}"
+		v="${BASH_REMATCH[3]}"
+		case "$u" in
+		ms) total=$((total + (n + 999) / 1000)) ;;
+		'' | s) total=$((total + n)) ;;
+		m) total=$((total + n * 60)) ;;
+		h) total=$((total + n * 3600)) ;;
+		d) total=$((total + n * 86400)) ;;
+		w) total=$((total + n * 604800)) ;;
+		M) total=$((total + n * 2592000)) ;;
+		y) total=$((total + n * 31536000)) ;;
+		esac
+	done
+	echo "$total"
+}
+send_timeouts="$(grep -Eo '(^|[^_[:alnum:]])send_timeout[[:space:]]+[^;[:space:]]+' <<<"$active" | sed 's/.*send_timeout[[:space:]]*//' || true)"
+[ -n "$send_timeouts" ] || fail "example must set send_timeout (at most 60s)"
+for v in $send_timeouts; do
+	secs="$(nginx_seconds "$v")" || fail "cannot parse send_timeout $v"
+	[ "$secs" -le 60 ] || fail "send_timeout $v is longer than 60s: a stalled client would hold a download slot that long"
+done
+grep -Eq '(^|[;{[:space:]])limit_conn_zone[[:space:]]+[^;]+zone=[A-Za-z0-9_]+:[0-9]+[kKmM];' <<<"$active" || fail "example must define an active limit_conn_zone"
+grep -Eq '(^|[;{[:space:]])limit_conn[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[0-9]+;' <<<"$active" || fail "example must apply an active limit_conn"
+note "static policy ok (send_timeout <= 60s, limit_conn active)"
 
 # Fixture tree, readable by uid 65532.
 data="$tmp/data"
@@ -107,6 +169,8 @@ cp "$repo/examples/config.container.yaml" "$tmp/config.yaml"
 sed -i.bak "s#^trusted_proxies: .*#trusted_proxies: [\"$NGINX_IP/32\"]#" "$tmp/config.yaml"
 rm -f "$tmp/config.yaml.bak"
 grep -q "^trusted_proxies: \\[\"$NGINX_IP/32\"\\]" "$tmp/config.yaml" || fail "trusted_proxies rewrite failed"
+# One download per address, so the stalled client of step 12 holds it.
+printf 'limits:\n  downloads_per_ip: 1\n' >>"$tmp/config.yaml"
 chmod 0644 "$tmp/config.yaml"
 
 if [ "${SAFEFTP_SMOKE_NOBUILD:-}" != "1" ]; then
@@ -219,6 +283,22 @@ grep -qi '^Content-Range: bytes 10-19/52428800' <<<"$rh" || fail "Content-Range 
 [ "$(head -c 20 "$data/linux/big50.bin" | tail -c 10 | od -An -tx1 | tr -d ' \n')" = "$(od -An -tx1 <"$tmp/range.out" | tr -d ' \n')" ] || fail "Range body bytes differ"
 note "Range 206 ok"
 
+# 6b. HEAD through nginx: headers only (Content-Length of the file, no body); If-Range with the
+# matching ETag keeps the 206, a stale validator falls back to the full 200 body.
+hh="$(cu -I "$url")"
+grep -q '^HTTP/[0-9.]* 200' <<<"$hh" || fail "HEAD through nginx not 200: $hh"
+grep -qi '^Content-Length: 52428800' <<<"$hh" || fail "HEAD Content-Length wrong: $hh"
+[ "$(cu -I -o /dev/null -w '%{size_download}' "$url")" = 0 ] || fail "HEAD returned a body"
+etag="$(sed -n 's/^[Ee][Tt]ag: *\(.*[^[:space:]]\)[[:space:]]*$/\1/p' <<<"$hh" | head -1)"
+[ -n "$etag" ] || fail "HEAD response has no ETag: $hh"
+irh="$(cu -D - -o "$tmp/ifrange.out" -H 'Range: bytes=10-19' -H "If-Range: $etag" "$url")"
+grep -q '^HTTP/[0-9.]* 206' <<<"$irh" || fail "If-Range with the matching ETag not 206: $irh"
+[ "$(wc -c <"$tmp/ifrange.out" | tr -d ' ')" = 10 ] || fail "If-Range 206 body size"
+irs="$(cu -D - -o /dev/null -w 'SIZE=%{size_download}\n' -H 'Range: bytes=10-19' -H 'If-Range: "stale-etag"' "$url")"
+grep -q '^HTTP/[0-9.]* 200' <<<"$irs" || fail "If-Range with a stale ETag not 200: $irs"
+grep -q '^SIZE=52428800$' <<<"$irs" || fail "If-Range with a stale ETag did not send the full body: $irs"
+note "HEAD and If-Range (match 206, stale 200) ok"
+
 # 7. POST is refused by nginx itself with 405.
 ph="$(cu -D - -o /dev/null -X POST -d x=1 "$base/iso/linux/hello.txt")"
 grep -q '^HTTP/[0-9.]* 405' <<<"$ph" || fail "POST not 405: $ph"
@@ -283,5 +363,43 @@ got="$(sed -n 's/.*"ip":"\([^"]*\)".*/\1/p' <<<"$line")"
 nginx_ip="$(ngx_exec grep 'xff-probe' /var/log/nginx/safeftp.access.log | tail -1 | cut -d' ' -f1)"
 [ "$got" = "$nginx_ip" ] || fail "app logged $got but nginx saw the client as $nginx_ip"
 note "client ip $got (nginx's \$remote_addr), forged XFF overwritten"
+
+# 12. Stalled client (M-01): a client that requests the 50 MB file and then
+# stops reading (its openssl output goes to a pipe nobody reads, so its TCP
+# window closes) holds its one download slot only until nginx's send_timeout
+# drops it. Probes from the same address are HEAD requests (they take a
+# download slot too): 429 while the stall holds it, 200 once it is freed.
+# This is a Linux TCP stack (nginx in a container); see the README caveat
+# for BSD/macOS hosts.
+probe_code() {
+	bounded 20 docker exec "$stall" sh -c "printf 'HEAD /iso/linux/hello.txt HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n' | openssl s_client -quiet -connect $NGINX_IP:443 -servername $HOST 2>/dev/null | head -1" 2>/dev/null |
+		sed -n 's#^HTTP/1\.1 \([0-9][0-9]*\).*#\1#p'
+}
+bounded 60 docker run -d --rm --name "$stall" --network "$netname" --ip "$STALL_IP" --entrypoint sh "$OPENSSL" \
+	-c "(printf 'GET /iso/linux/big50.bin HTTP/1.1\r\nHost: $HOST\r\n\r\n'; sleep 600) | openssl s_client -quiet -connect $NGINX_IP:443 -servername $HOST 2>/dev/null | sleep 600" >/dev/null ||
+	fail "could not start the stalled client"
+held=""
+code=""
+for _ in $(seq 1 40); do
+	code="$(probe_code || true)"
+	[ -n "$code" ] || fail "stall check: probe failed (stalled client container gone?)"
+	[ "$code" = 429 ] && { held=1; break; }
+	sleep 0.25
+done
+[ -n "$held" ] || fail "the stalled client never held its download slot (last probe: ${code:-none})"
+t0="$(date +%s)"
+freed=""
+for _ in $(seq 1 80); do
+	code="$(probe_code || true)"
+	[ -n "$code" ] || fail "stall check: probe failed (stalled client container gone?)"
+	[ "$code" = 200 ] && { freed=1; break; }
+	sleep 0.5
+done
+t1="$(date +%s)"
+[ -n "$freed" ] || fail "download slot of a stalled client not freed (send_timeout ${STALL_TIMEOUT}s; last probe: ${code:-none})"
+[ $((t1 - t0)) -le $((STALL_TIMEOUT + 15)) ] || fail "stalled client's slot freed only after $((t1 - t0)) s (send_timeout ${STALL_TIMEOUT}s)"
+[ "$(bounded 20 docker inspect -f '{{.State.Running}}' "$stall")" = true ] || fail "the stalled client exited: the slot must be freed by nginx, not by the client"
+docker rm -f "$stall" >/dev/null 2>&1 || true
+note "stalled client dropped by send_timeout ${STALL_TIMEOUT}s: slot freed after $((t1 - t0)) s"
 
 note "OK"

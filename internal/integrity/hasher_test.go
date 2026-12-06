@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -192,20 +193,20 @@ func TestThrottle(t *testing.T) {
 	}
 }
 
-func TestLimiterNoBurstCredit(t *testing.T) {
+func TestLimiterBoundedCredit(t *testing.T) {
 	clk := newClock()
 	l := newLimiter(clk.now, clk.sleep)
 	ctx := context.Background()
 	_ = l.wait(ctx, miB, miB)
 	clk.mu.Lock()
-	clk.t = clk.t.Add(time.Hour) // long idle must not bank credit
+	clk.t = clk.t.Add(time.Hour) // long idle may bank at most limiterCredit
 	clk.mu.Unlock()
 	before := clk.total()
 	_ = l.wait(ctx, 2*miB, miB)
-	if got := clk.total() - before; got != 2*time.Second {
-		t.Fatalf("slept %v after idle, want 2s", got)
+	if got, want := clk.total()-before, 2*time.Second-limiterCredit; got != want {
+		t.Fatalf("slept %v after idle, want %v", got, want)
 	}
-	if err := l.wait(ctx, miB, 0); err != nil || clk.total()-before != 2*time.Second {
+	if err := l.wait(ctx, miB, 0); err != nil || clk.total()-before != 2*time.Second-limiterCredit {
 		t.Fatal("rate 0 must be unlimited")
 	}
 }
@@ -740,5 +741,66 @@ func TestRacyFileWritesNoCheckpoint(t *testing.T) {
 	}
 	if _, err := os.Stat(h.ckptPath("pub/src/big")); !os.IsNotExist(err) {
 		t.Fatalf("checkpoint written for a racy file: %v", err)
+	}
+}
+
+// Within saveEvery of the last save, completed hashes do not write the cache
+// again; once the window has passed, exactly one more write happens.
+func TestSaveThrottle(t *testing.T) {
+	f := newHFix(t)
+	clk := newClock()
+	h := f.hasher(HasherOptions{now: clk.now, sleep: clk.sleep})
+	saves := 0
+	f.cache.rename = func(a, b string) error { saves++; return os.Rename(a, b) }
+
+	f.cache.Put("pub/src/a", entry(shaA))
+	h.maybeSave()
+	f.cache.Put("pub/src/b", entry(shaB))
+	h.maybeSave()
+	if saves != 0 {
+		t.Fatalf("saves inside the throttle window = %d, want 0", saves)
+	}
+	if err := clk.sleep(context.Background(), saveEvery); err != nil {
+		t.Fatal(err)
+	}
+	h.maybeSave()
+	f.cache.Put("pub/src/c", entry(shaA))
+	h.maybeSave() // same instant as the save just made
+	if saves != 1 {
+		t.Fatalf("saves after the window = %d, want 1", saves)
+	}
+}
+
+// Stop gives up at its context deadline when a worker cannot be interrupted.
+func TestStopReturnsWhenWorkerBlocked(t *testing.T) {
+	f := newHFix(t)
+	f.write("big", pattern(2*miB))
+	h := f.hasher(HasherOptions{CheckpointEvery: 100 * miB})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h.o.afterRead = func(_ string, _ int64) {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	t.Cleanup(func() {
+		close(release)
+		f.wait(h)
+	})
+	h.Enqueue(job("big"))
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker never started")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := h.Stop(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Stop took %v with a 100ms timeout", d)
 	}
 }

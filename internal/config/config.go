@@ -126,7 +126,7 @@ func normaliseBaseURL(raw string) string {
 		host = "[" + host + "]"
 	}
 	port := u.Port()
-	if n, err := strconv.Atoi(port); err == nil && n >= 1 && n <= 65535 {
+	if n, ok := parsePort(port); ok {
 		port = strconv.Itoa(n) // canonical form; invalid ports stay for Validate
 	}
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {

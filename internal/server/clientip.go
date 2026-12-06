@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+
+	"github.com/saddemu/safeftp/internal/config"
 )
 
 // maxXFFHops bounds how many X-Forwarded-For entries are walked from the
@@ -89,36 +91,13 @@ func parseXFFEntry(s string) (netip.Addr, bool) {
 func ParsePrefixes(cidrs []string) ([]netip.Prefix, error) {
 	out := make([]netip.Prefix, 0, len(cidrs))
 	for i, s := range cidrs {
-		p, err := parsePrefix(s)
+		p, err := config.ParseTrustedProxy(s)
 		if err != nil {
 			return nil, fmt.Errorf("invalid trusted_proxies entry %d", i)
 		}
 		out = append(out, p)
 	}
 	return out, nil
-}
-
-func parsePrefix(s string) (netip.Prefix, error) {
-	if !strings.Contains(s, "/") {
-		a, err := netip.ParseAddr(s)
-		if err != nil {
-			return netip.Prefix{}, err
-		}
-		a = a.Unmap()
-		return netip.PrefixFrom(a, a.BitLen()), nil
-	}
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		return netip.Prefix{}, err
-	}
-	a, bits := p.Addr(), p.Bits()
-	if a.Is4In6() {
-		if bits < 96 {
-			return netip.Prefix{}, fmt.Errorf("4in6 prefix too short")
-		}
-		a, bits = a.Unmap(), bits-96
-	}
-	return netip.PrefixFrom(a, bits).Masked(), nil
 }
 
 // AnonymizeIP zeroes the host bits of a: IPv4 keeps /24, IPv6 keeps /48.

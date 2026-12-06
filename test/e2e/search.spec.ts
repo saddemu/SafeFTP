@@ -34,7 +34,9 @@ test("fast typing renders only the last query", async ({ page }) => {
 	});
 	await page.locator("#q").pressSequentially("debi", { delay: 30 });
 	await expect(page.locator("#live-results mark")).toHaveText("debi");
-	expect(queries).toEqual(["debi"]);
+	// Polled, not a one-shot snapshot: a stray earlier request would show up
+	// (and a late one is waited for) instead of racing the assertion.
+	await expect.poll(() => queries).toEqual(["debi"]);
 });
 
 test("Escape restores the listing", async ({ page }) => {
@@ -155,6 +157,38 @@ test("a hostile name is rendered as text inside bdi", async ({ page }) => {
 	);
 });
 
+test("live search shows a bidi override visibly, href intact", async ({
+	page,
+}) => {
+	await page.goto("/iso/linux/");
+	await page.locator("#q").pressSequentially("invoice");
+	const name = page.locator("#live-results a.name");
+	await expect(name).toHaveCount(1);
+	await expect(name.locator("bdi")).toHaveText(
+		"/media/films/invoice⟨U+202E⟩fdp.exe",
+	);
+	await expect(name.locator("mark")).toHaveText("invoice");
+	await expect(name).toHaveAttribute(
+		"title",
+		"/media/films/invoice⟨U+202E⟩fdp.exe",
+	);
+	await expect(name).toHaveAttribute(
+		"href",
+		"/media/films/invoice%E2%80%AEfdp.exe",
+	);
+	expect(await name.evaluate((el) => el.textContent)).not.toContain("\u202e");
+	// The server-rendered results page does the same.
+	await page.goto("/-/search?q=invoice");
+	const server = page.locator("a.name", { hasText: "invoice" });
+	await expect(server.locator("bdi")).toHaveText(
+		"/media/films/invoice⟨U+202E⟩fdp.exe",
+	);
+	await expect(server).toHaveAttribute(
+		"href",
+		"/media/films/invoice%E2%80%AEfdp.exe",
+	);
+});
+
 test("the stagger delays rise from n1 to n7 and stay within 120ms", async ({
 	page,
 }) => {
@@ -245,12 +279,8 @@ test("hostile hrefs and malformed items are never rendered as links", async ({
 	await expect(live.locator("a[href]")).toHaveAttribute("href", "/ok/d");
 	await expect(live.locator("li span.name")).toHaveCount(4);
 	await expect(live.locator("li span.name").first()).toHaveText("/iso/a");
-	const hrefs = await page.evaluate(() =>
-		Array.from(document.querySelectorAll("#live-results [href]")).map((el) =>
-			el.getAttribute("href"),
-		),
-	);
-	expect(hrefs).toEqual(["/ok/d"]);
+	await expect(live.locator("[href]")).toHaveCount(1);
+	await expect(live.locator("[href]")).toHaveAttribute("href", "/ok/d");
 });
 
 test("a stale failed request never shows the error", async ({ page }) => {

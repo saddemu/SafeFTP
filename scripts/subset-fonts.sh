@@ -8,6 +8,9 @@ JBM_VERSION="2.304"
 # The v2.304 release predates GitHub asset digests (the API reports null), so
 # this is the sha256 of the release zip computed after a TLS download.
 JBM_SHA256="6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
+# Pinned so the subsets are reproducible (fonttools 4.69.1 with its woff2 dependency brotli 1.2.1).
+FONTTOOLS_SPEC='fonttools[woff]==4.69.1'
+BROTLI_SPEC='brotli==1.2.1'
 UNICODES="U+0020-007E,U+00A0-00FF,U+0100-017F,U+2010-2027,U+2030-203A,U+2190-2193,U+2212"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +28,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 zip="$tmp/jetbrains-mono.zip"
-curl -fsSL -o "$zip" \
+curl --proto '=https' --tlsv1.2 -fsSL -o "$zip" \
 	"https://github.com/JetBrains/JetBrainsMono/releases/download/v${JBM_VERSION}/JetBrainsMono-${JBM_VERSION}.zip"
 
 actual="$(sha256_of "$zip")"
@@ -44,7 +47,7 @@ unzip -q "$zip" \
 
 mkdir -p "$out"
 subset() { # <ttf name> <weight>
-	uvx --from 'fonttools[woff]' pyftsubset "$tmp/x/fonts/ttf/JetBrainsMono-$1.ttf" \
+	uvx --from "$FONTTOOLS_SPEC" --with "$BROTLI_SPEC" pyftsubset "$tmp/x/fonts/ttf/JetBrainsMono-$1.ttf" \
 		--unicodes="$UNICODES" \
 		--layout-features='' \
 		--flavor=woff2 --no-hinting --desubroutinize \

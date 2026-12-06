@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"github.com/saddemu/safeftp/internal/i18n"
 	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/minisign"
+	"github.com/saddemu/safeftp/internal/resolve"
 	"github.com/saddemu/safeftp/internal/scanner"
 	"github.com/saddemu/safeftp/internal/web"
 )
@@ -250,7 +252,7 @@ func TestReprDigestOnlyWhenFresh(t *testing.T) {
 	if rec := f.do("HEAD", path); rec.Code != 200 || rec.Header().Get("Repr-Digest") != want {
 		t.Errorf("HEAD: %d Repr-Digest=%q", rec.Code, rec.Header().Get("Repr-Digest"))
 	}
-	etag := etagOf(t, filepath.Join(f.root, "linux", "hello.txt"))
+	etag := f.etagOf(t, filepath.Join(f.root, "linux", "hello.txt"))
 	if rec := f.do("GET", path, "If-None-Match", etag); rec.Code != 304 || rec.Header().Get("Repr-Digest") != "" {
 		t.Errorf("304: %d Repr-Digest=%q", rec.Code, rec.Header().Get("Repr-Digest"))
 	}
@@ -535,3 +537,55 @@ func TestSigCacheBounded(t *testing.T) {
 // farFuture is a wall clock a day ahead so freshly written test files are not
 // racily clean for the hasher.
 func farFuture() time.Time { return time.Now().Add(24 * time.Hour) }
+
+// TestSumsHandlerDeadline: a slow tree makes SHA256SUMS answer the generic
+// 503 with Retry-After once the handler deadline passes, and log a warning.
+func TestSumsHandlerDeadline(t *testing.T) {
+	f := newIntegrityFixture(t, func(c *config.Config) { c.Limits.HandlerTimeout = 100 * time.Millisecond })
+	f.s.buildSums = func(ctx context.Context, _ *resolve.Resolver, _ *integrity.Cache, _ *integrity.Hasher, _, _ string, _ []string) (integrity.SumsResult, error) {
+		<-ctx.Done()
+		return integrity.SumsResult{}, ctx.Err()
+	}
+	start := time.Now()
+	rec := f.do("GET", "/-/sums/iso/linux/many/SHA256SUMS")
+	if el := time.Since(start); el > 100*time.Millisecond+time.Second {
+		t.Fatalf("took %v, want within HandlerTimeout + 1s", el)
+	}
+	checkErrorResponse(t, "sums deadline", rec, 503)
+	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != workRetryAfter {
+		t.Errorf("Retry-After = %q, want [%s]", got, workRetryAfter)
+	}
+	var logged bool
+	for _, r := range logRecords(t, f.logs.String()) {
+		if r["msg"] == "sums deadline exceeded" && r["level"] == "WARN" {
+			logged = true
+		}
+	}
+	if !logged {
+		t.Error("deadline not logged at WARN")
+	}
+}
+
+// TestSumsCanceledClient: a canceled request is a DEBUG record and a 503.
+func TestSumsCanceledClient(t *testing.T) {
+	f := newIntegrityFixture(t)
+	f.s.buildSums = func(context.Context, *resolve.Resolver, *integrity.Cache, *integrity.Hasher, string, string, []string) (integrity.SumsResult, error) {
+		return integrity.SumsResult{}, context.Canceled
+	}
+	rec := f.do("GET", "/-/sums/iso/linux/many/SHA256SUMS")
+	if rec.Code != 503 {
+		t.Fatalf("got %d, want 503", rec.Code)
+	}
+	var found bool
+	for _, r := range logRecords(t, f.logs.String()) {
+		if r["msg"] == "sums canceled" {
+			found = true
+			if r["level"] != "DEBUG" {
+				t.Errorf("canceled logged at %v, want DEBUG", r["level"])
+			}
+		}
+	}
+	if !found {
+		t.Error("no \"sums canceled\" record")
+	}
+}

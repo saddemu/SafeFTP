@@ -193,6 +193,11 @@ func TestValidate(t *testing.T) {
 		{"base_url unparsable", func(c *Config) { c.BaseURL = "https://%zz" }, "base_url"},
 		{"bad cidr", func(c *Config) { c.TrustedProxies = []string{"192.0.2.0/33"} }, "invalid trusted_proxies"},
 		{"good cidr", func(c *Config) { c.TrustedProxies = []string{"172.30.53.1/32", "2001:db8::/32"} }, ""},
+		{"single ip", func(c *Config) { c.TrustedProxies = []string{"203.0.113.9", "2001:db8::1"} }, ""},
+		{"4in6 cidr", func(c *Config) { c.TrustedProxies = []string{"::ffff:198.51.100.0/120"} }, ""},
+		{"4in6 too short", func(c *Config) { c.TrustedProxies = []string{"::ffff:198.51.100.0/64"} }, "invalid trusted_proxies"},
+		{"zoned ip", func(c *Config) { c.TrustedProxies = []string{"fe80::1%eth0"} }, "invalid trusted_proxies"},
+		{"zoned prefix", func(c *Config) { c.TrustedProxies = []string{"fe80::1%eth0/64"} }, "invalid trusted_proxies"},
 		{"bad hidden pattern", func(c *Config) { c.HiddenPatterns = []string{"["} }, "invalid hidden pattern"},
 		// Fold soundness is the resolver's check; config only needs valid globs.
 		{"hidden escaped backslash then class", func(c *Config) { c.HiddenPatterns = []string{`\\[^x]`} }, ""},
@@ -392,5 +397,38 @@ func TestParseBaseURLNormalisation(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 		})
+	}
+}
+
+// TestValidateTrustedProxySingleIP: a bare IP is a valid trusted_proxies
+// entry, as the server accepts it.
+func TestValidateTrustedProxySingleIP(t *testing.T) {
+	c := validConfig()
+	c.TrustedProxies = []string{"203.0.113.9"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseTrustedProxy(t *testing.T) {
+	for in, want := range map[string]string{
+		"203.0.113.9":             "203.0.113.9/32",
+		"::ffff:203.0.113.9":      "203.0.113.9/32",
+		"2001:db8::1":             "2001:db8::1/128",
+		"::ffff:198.51.100.0/120": "198.51.100.0/24",
+		"192.0.2.9/24":            "192.0.2.0/24",
+	} {
+		got, err := ParseTrustedProxy(in)
+		if err != nil || got.String() != want {
+			t.Errorf("ParseTrustedProxy(%q) = %v, %v; want %s", in, got, err, want)
+		}
+	}
+}
+
+func TestParseTrustedProxyRejectsZone(t *testing.T) {
+	for _, in := range []string{"fe80::1%eth0", "fe80::1%eth0/64", "fe80::%1"} {
+		if p, err := ParseTrustedProxy(in); err == nil {
+			t.Errorf("ParseTrustedProxy(%q) = %v, want error", in, p)
+		}
 	}
 }

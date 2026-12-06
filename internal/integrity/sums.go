@@ -2,6 +2,7 @@ package integrity
 
 import (
 	"bytes"
+	"context"
 	"io/fs"
 	"slices"
 	"strings"
@@ -28,8 +29,8 @@ type SumsResult struct {
 // the target is regular), minus files the hasher found unreadable, sorted by
 // name bytes. A file counts as hashed only if the cache entry matches its
 // current stat tuple (Lookup). Every error wraps resolve.ErrNotFound and
-// carries no path.
-func BuildSums(res *resolve.Resolver, c *Cache, h *Hasher, section, source string, rel []string) (SumsResult, error) {
+// carries no path. ctx is checked per entry; its error is returned as is.
+func BuildSums(ctx context.Context, res *resolve.Resolver, c *Cache, h *Hasher, section, source string, rel []string) (SumsResult, error) {
 	root, ok := res.Root(section, source)
 	if !ok {
 		return SumsResult{}, resolve.ErrNotFound
@@ -61,6 +62,9 @@ func BuildSums(res *resolve.Resolver, c *Cache, h *Hasher, section, source strin
 	var body bytes.Buffer
 	res0 := SumsResult{Complete: true}
 	for _, de := range des {
+		if err := ctx.Err(); err != nil {
+			return SumsResult{}, err
+		}
 		name := de.Name()
 		fi, err := de.Info()
 		if err != nil || !res.Eligible(name, fi.Mode()) {

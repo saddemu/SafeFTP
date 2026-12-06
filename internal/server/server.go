@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,6 +50,10 @@ type Options struct {
 	// SigningKey, when set (and Cache is set), enables
 	// /-/sums/.../SHA256SUMS.minisig.
 	SigningKey *minisign.PrivateKey
+
+	// ETagKey keys the download ETags (32 bytes, integrity.LoadETagKey). nil
+	// means a random key per instance: ETags then change on every restart.
+	ETagKey []byte
 }
 
 type server struct {
@@ -67,8 +72,10 @@ type server struct {
 	cache     *integrity.Cache  // nil: no SHA256SUMS, no Repr-Digest
 	hasher    *integrity.Hasher // nil: no unreadable-file filtering
 	sumsPages map[i18n.Lang]genericPage
+	work      chan struct{} // global listing/search/sums slots (M-02)
 
 	signKey *minisign.PrivateKey // nil: no .minisig route
+	etagKey []byte               // download ETag key, never logged
 	sigs    *sigCache
 	now     func() time.Time
 
@@ -77,6 +84,10 @@ type server struct {
 
 	// list is listing.List; tests replace it to inject failures.
 	list func(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (listing.Page, error)
+	// marshalJSON is json.Marshal for the search API; tests replace it to reach the 500 path.
+	marshalJSON func(v any) ([]byte, error)
+	// buildSums is integrity.BuildSums; tests replace it to inject a slow tree.
+	buildSums func(ctx context.Context, res *resolve.Resolver, c *integrity.Cache, h *integrity.Hasher, section, source string, rel []string) (integrity.SumsResult, error)
 
 	// testRoutes holds test-only handlers for exact /-/ paths; nil in
 	// production.
@@ -99,6 +110,13 @@ func newServer(o Options) (*server, error) {
 	}
 	if o.Assets == nil {
 		return nil, errors.New("server: Assets are required")
+	}
+	etagKey := o.ETagKey
+	switch {
+	case etagKey == nil:
+		etagKey = randomETagKey()
+	case len(etagKey) != etagKeySize:
+		return nil, fmt.Errorf("server: ETag key must be %d bytes", etagKeySize)
 	}
 	trusted, err := ParsePrefixes(o.Config.TrustedProxies)
 	if err != nil {
@@ -136,6 +154,8 @@ func newServer(o Options) (*server, error) {
 		hasher:   o.Hasher,
 		now:      time.Now,
 		sigs:     newSigCache(sigCacheMax),
+		work:     newWorkSlots(),
+		etagKey:  etagKey,
 	}
 	if o.Cache != nil {
 		s.signKey = o.SigningKey
@@ -143,6 +163,8 @@ func newServer(o Options) (*server, error) {
 	if s.dl == nil {
 		s.dl = NewDownloadLimiter(o.Config.Limits.DownloadsPerIP, o.Config.Limits.DownloadsTotal)
 	}
+	s.buildSums = integrity.BuildSums
+	s.marshalJSON = json.Marshal
 	s.list = func(ctx context.Context, res *resolve.Resolver, t resolve.Target, page, pageSize int, salt string) (listing.Page, error) {
 		var skip func(section, source, rel string) bool
 		if s.hasher != nil {

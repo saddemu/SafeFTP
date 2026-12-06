@@ -127,16 +127,24 @@ func etagMatch(header, etag string) bool {
 }
 
 // listing renders one page of directory t in lang. The listing work runs
-// under the handler deadline; a panic propagates to recoverPanic.
+// under the handler deadline, which also bounds the wait for a global work
+// slot; a panic propagates to recoverPanic.
 func (s *server) listing(w http.ResponseWriter, r *http.Request, t resolve.Target, page int, lang i18n.Lang) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Limits.HandlerTimeout)
 	defer cancel()
+	release, ok := s.acquireWork(ctx, w, r, lang)
+	if !ok {
+		return
+	}
+	// Deferred at once, so a panic in list or render returns the slot too.
+	// Held through rendering: the page's buffers are part of the bounded work.
+	defer release()
 	pg, err := s.list(ctx, s.res, t, page, s.cfg.PageSize, s.renderKey+"|"+string(lang))
 	if err != nil {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			s.log.LogAttrs(r.Context(), slog.LevelWarn, "listing deadline exceeded")
-			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable)
+			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable, "Retry-After", workRetryAfter)
 		case errors.Is(err, context.Canceled):
 			s.log.LogAttrs(r.Context(), slog.LevelDebug, "listing canceled")
 			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable)

@@ -8,7 +8,7 @@
 	"scripts": {
 		"build": "node web/build.mjs",
 		"lint": "biome ci .",
-		"test": "node --test test/e2e/css-guard.test.mjs",
+		"test": "node --test test/e2e/css-guard.test.mjs test/e2e/query.test.mjs test/e2e/bidi.test.mjs",
 		"typecheck": "tsc --noEmit",
 		"e2e": "playwright test",
 		"lhci": "lhci autorun"

@@ -24,6 +24,7 @@ jobs:
       contents: read
     outputs:
       digest: ${{ steps.index.outputs.digest }}
+      latest: ${{ steps.latest.outputs.latest }}
     env:
       # aquasec/trivy v0.76.2 digest, identical to the one in ci.yml (see the comment there about the
       # March 2026 Trivy compromise). Only the container image is used, never trivy-action or setup-trivy.
@@ -54,6 +55,27 @@ jobs:
             echo "refusing to release: the tagged commit is not reachable from main" >&2
             exit 1
           fi
+      - name: Decide whether this release moves latest
+        # `latest` only ever moves forward: a final release (no `-` suffix) gets it only when no higher final
+        # semver tag exists. Prereleases never get it. Needs the full tag list (fetch-depth: 0 above).
+        id: latest
+        run: |
+          set -euo pipefail
+          cur="$GITHUB_REF_NAME"
+          latest=false
+          if [[ "$cur" != *-* ]]; then
+            top="$(git tag --list 'v*' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+            if [ -z "$top" ] || [ -z "$(git tag --list "$cur")" ]; then
+              echo "refusing to release: the current tag is missing from the tag list" >&2
+              exit 1
+            fi
+            if [ "$top" = "$cur" ]; then
+              latest=true
+            fi
+          fi
+          [[ "$latest" =~ ^(true|false)$ ]]
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Tag $cur moves latest: $latest"
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -108,12 +130,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/trivy-image" "$RUNNER_TEMP/trivy-cache"
-          docker save safeftp:release-amd64 -o "$RUNNER_TEMP/trivy-image/image.tar"
-          docker run --rm \
-            -v "$RUNNER_TEMP/trivy-image:/image:ro" \
-            -v "$RUNNER_TEMP/trivy-cache:/cache" \
-            "$TRIVY_IMAGE" image --cache-dir /cache --input /image/image.tar \
-            --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+          # Both architectures: Trivy reads an image tarball of another architecture without emulation.
+          for arch in amd64 arm64; do
+            docker save "safeftp:release-$arch" -o "$RUNNER_TEMP/trivy-image/image.tar"
+            docker run --rm \
+              -v "$RUNNER_TEMP/trivy-image:/image:ro" \
+              -v "$RUNNER_TEMP/trivy-cache:/cache" \
+              "$TRIVY_IMAGE" image --cache-dir /cache --input /image/image.tar \
+              --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+            rm -f "$RUNNER_TEMP/trivy-image/image.tar"
+          done
 
   publish:
     name: publish
@@ -133,6 +159,8 @@ jobs:
         with:
           egress-policy: audit
       - name: Validate tag name and prepare
+        env:
+          VERIFIED_LATEST: ${{ needs.verify.outputs.latest }}
         run: |
           set -euo pipefail
           re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
@@ -140,12 +168,13 @@ jobs:
             echo "refusing to release: not a valid release tag" >&2
             exit 1
           fi
-          # `latest` only for final releases: a tag with a `-` suffix is a prerelease.
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "TAG_LATEST=false" >> "$GITHUB_ENV"
-          else
-            echo "TAG_LATEST=true" >> "$GITHUB_ENV"
+          # `latest` was decided in `verify` (highest final semver only); a prerelease never gets it.
+          [[ "$VERIFIED_LATEST" =~ ^(true|false)$ ]]
+          if [[ "$GITHUB_REF_NAME" == *-* && "$VERIFIED_LATEST" != false ]]; then
+            echo "refusing to release: a prerelease must not move latest" >&2
+            exit 1
           fi
+          echo "TAG_LATEST=$VERIFIED_LATEST" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,7 +193,8 @@ jobs:
       - name: Build and push multi-arch image
         id: build
         # Same pinned BuildKit and rewrite-timestamp as `make image-repro`. The image is first built without
-        # pushing and its index digest must equal the one `verify` checked and scanned; only then is it pushed.
+        # pushing and its index digest must equal the one `verify` checked and scanned; only then is it pushed,
+        # by digest and WITHOUT tags: no tag exists until the image is signed and attested (last step).
         # No QEMU/binfmt: all RUN steps execute on the build platform (see the verify job).
         env:
           VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
@@ -177,26 +207,21 @@ jobs:
           [[ "$buildkit" =~ ^moby/buildkit@sha256:[0-9a-f]{64}$ ]]
           builder="safeftp-release"
           docker buildx create --name "$builder" --driver docker-container --driver-opt "image=$buildkit" >/dev/null
-          tags=(-t "$IMAGE:$GITHUB_REF_NAME")
-          if [ "$TAG_LATEST" = "true" ]; then
-            tags+=(-t "$IMAGE:latest")
-          fi
-          build() { # push=true|false, metadata file
+          build() { # output spec, metadata file
             docker buildx build --builder "$builder" --provenance=false --sbom=false \
               --platform linux/amd64,linux/arm64 \
               --build-arg VERSION="$GITHUB_REF_NAME" --build-arg SOURCE_DATE_EPOCH="$epoch" \
-              "${tags[@]}" \
-              --output "type=image,push=$1,rewrite-timestamp=true" \
+              --output "$1" \
               --metadata-file "$2" .
           }
-          build false "$RUNNER_TEMP/meta-dry.json"
+          build "type=image,push=false,rewrite-timestamp=true" "$RUNNER_TEMP/meta-dry.json"
           dry="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/meta-dry.json")"
           [[ "$dry" =~ ^sha256:[0-9a-f]{64}$ ]]
           if [ "$dry" != "$VERIFIED_DIGEST" ]; then
             echo "refusing to push: index digest $dry differs from the verified $VERIFIED_DIGEST" >&2
             exit 1
           fi
-          build true "$RUNNER_TEMP/meta.json"
+          build "type=image,push-by-digest=true,name=$IMAGE,push=true,rewrite-timestamp=true" "$RUNNER_TEMP/meta.json"
           digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/meta.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           if [ "$digest" != "$VERIFIED_DIGEST" ]; then
@@ -228,27 +253,65 @@ jobs:
           syft --platform linux/amd64 "$IMAGE@$DIGEST_AMD64" -o "spdx-json=$RUNNER_TEMP/sbom-amd64.spdx.json"
           syft --platform linux/arm64 "$IMAGE@$DIGEST_ARM64" -o "spdx-json=$RUNNER_TEMP/sbom-arm64.spdx.json"
       - name: Attest SBOM (linux/amd64)
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest_amd64 }}
           sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json
           push-to-registry: true
+          create-storage-record: false
       - name: Attest SBOM (linux/arm64)
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest_arm64 }}
           sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json
           push-to-registry: true
+          create-storage-record: false
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        # actions/attest without a predicate input generates the SLSA build provenance, like the former
+        # attest-build-provenance wrapper.
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
           # The storage record would need the extra `artifact-metadata: write` permission.
           create-storage-record: false
+      - name: Tag the signed image
+        # Tags are created last, from the digest that was signed and attested. `imagetools create` from one
+        # digest must not change it; the resulting tags are checked against the signed digest.
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$TAG_LATEST" =~ ^(true|false)$ ]]
+          tags=("$IMAGE:$GITHUB_REF_NAME")
+          if [ "$TAG_LATEST" = "true" ]; then
+            # Re-check now: the decision from `verify` may be stale (a re-run of this job, or a newer release
+            # tagged meanwhile). Only the highest final semver tag moves latest.
+            top="$(git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}.git" 'refs/tags/v*' \
+              | sed -n 's#^.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' | sort -V | tail -n 1)"
+            if [ "$top" = "$GITHUB_REF_NAME" ]; then
+              tags+=("$IMAGE:latest")
+            else
+              echo "not moving latest: the highest final release tag is now ${top:-unknown}, not $GITHUB_REF_NAME"
+            fi
+          fi
+          args=()
+          for t in "${tags[@]}"; do
+            args+=(--tag "$t")
+          done
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          for t in "${tags[@]}"; do
+            got="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$t" | jq -er '.digest')"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "tag $t resolves to $got, not the signed $DIGEST" >&2
+              exit 1
+            fi
+            echo "Tagged $t -> $got"
+          done
       - name: Clean up
         if: always()
         run: |

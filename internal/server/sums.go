@@ -1,15 +1,16 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/saddemu/safeftp/internal/i18n"
-	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/resolve"
 )
 
@@ -79,8 +80,25 @@ func (s *server) sums(w http.ResponseWriter, r *http.Request, raw string) {
 		return
 	}
 	lang := s.lang(r)
-	res, err := integrity.BuildSums(s.res, s.cache, s.hasher, t.Section, t.Source, t.Rel)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Limits.HandlerTimeout)
+	defer cancel()
+	release, ok := s.acquireWork(ctx, w, r, lang)
+	if !ok {
+		return
+	}
+	defer release()
+	res, err := s.buildSums(ctx, s.res, s.cache, s.hasher, t.Section, t.Source, t.Rel)
 	if err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			s.log.LogAttrs(r.Context(), slog.LevelWarn, "sums deadline exceeded")
+			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable, "Retry-After", workRetryAfter)
+			return
+		case errors.Is(err, context.Canceled):
+			s.log.LogAttrs(r.Context(), slog.LevelDebug, "sums canceled")
+			s.writeErrorLang(w, r, lang, http.StatusServiceUnavailable)
+			return
+		}
 		s.log.LogAttrs(r.Context(), slog.LevelDebug, "sums failed", slog.String("reason", err.Error()))
 		s.writeErrorLang(w, r, lang, http.StatusNotFound)
 		return

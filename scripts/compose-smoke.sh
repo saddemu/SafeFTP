@@ -126,6 +126,8 @@ grep -qi '^Content-Range: bytes 10-19/200000' <<<"$rh" || fail "Content-Range wr
 hh="$(curl -sS -I "$url")"
 grep -q '^HTTP/[0-9.]* 200' <<<"$hh" || fail "HEAD not 200"
 grep -qi '^Content-Length: 200000' <<<"$hh" || fail "HEAD Content-Length wrong"
+etag1="$(sed -n 's/^[Ee][Tt]ag: *\(.*[^[:space:]]\)[[:space:]]*$/\1/p' <<<"$hh" | head -1)"
+[ -n "$etag1" ] || fail "HEAD has no ETag: $hh"
 note "download, Range, HEAD ok"
 
 # 3. SHA256SUMS: 503 until hashed, then 200 (poll, 120 s).
@@ -215,14 +217,23 @@ fi
 
 # 8. Restart regression: down (keeping volumes) then up must come back healthy
 # with the cache persisted (an upgrade path).
+# A marker file written into the cache volume before `down` must survive it, as proof that the volume
+# (and not just the app's own cache files) is kept.
+marker=smoke-restart-marker
+docker run --rm --volumes-from "$cid" --user 65532:65532 "$BUSYBOX" sh -c "echo persisted-$$ >/var/cache/safeftp/$marker" || fail "could not write the restart marker into the cache volume"
 dc down --remove-orphans >/dev/null 2>&1 || fail "docker compose down failed"
 dc up -d >/dev/null || fail "second docker compose up failed"
 cid="$(dc ps -q safeftp)"
 [ -n "$cid" ] || fail "no container id after restart"
 wait_healthy
 wait_sums
-cache_files="$(docker run --rm --volumes-from "$cid" --user 65532:65532 "$BUSYBOX" sh -c 'find /var/cache/safeftp -type f | wc -l')"
+got_marker="$(docker run --rm --volumes-from "$cid" --user 65532:65532 "$BUSYBOX" sh -c "cat /var/cache/safeftp/$marker" 2>&1 || true)"
+[ "$got_marker" = "persisted-$$" ] || fail "restart marker did not survive down/up (got: $got_marker)"
+cache_files="$(docker run --rm --volumes-from "$cid" --user 65532:65532 "$BUSYBOX" sh -c "find /var/cache/safeftp -type f ! -name $marker | wc -l")"
 [ "$cache_files" -gt 0 ] || fail "cache volume is empty after down/up (no persisted files)"
+# L-01: the ETag key lives in the cache volume, so the download ETag survives down/up.
+etag2="$(curl -sS --max-time 30 -I "$url" | sed -n 's/^[Ee][Tt]ag: *\(.*[^[:space:]]\)[[:space:]]*$/\1/p' | head -1)"
+[ "$etag2" = "$etag1" ] || fail "download ETag changed across down/up: $etag1 -> $etag2"
 note "restart ok ($cache_files cache files persisted)"
 
 note "OK"

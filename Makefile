@@ -10,7 +10,7 @@ GOLANGCI := go tool -modfile=tools/golangci/go.mod golangci-lint
 RESOLVE_PKG := github.com/saddemu/safeftp/internal/resolve
 SEARCH_PKG := github.com/saddemu/safeftp/internal/search
 
-.PHONY: all tools fmt lint test fuzz scan build bench web lint-web web-repro e2e lhci image image-check image-repro lint-docker print-buildkit-image
+.PHONY: all tools fmt lint test fuzz scan build bench bench-load bench-idle web lint-web web-repro e2e lhci image image-check image-repro lint-docker print-buildkit-image
 
 all: lint test build
 
@@ -96,6 +96,13 @@ bench:
 	else \
 		echo "bench skipped: no internal packages yet"; \
 	fi
+
+# Manual measurement scripts (see test/load/README.md); never run in CI.
+bench-load:
+	bash test/load/throughput.sh
+
+bench-idle:
+	bash test/load/idle.sh
 
 # v2.15.1-alpine
 HADOLINT_IMAGE :=hadolint/hadolint@sha256:a1d49ae1a4e83c1dbad26b8c1ad7588c8bd1e04f4866b34ad3cac50335198552

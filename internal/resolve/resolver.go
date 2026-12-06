@@ -250,8 +250,24 @@ func (r *Resolver) Hidden(name string) bool {
 // foldName returns the comparison form used for hidden matching: full
 // Unicode case folding (so "ſ" matches "s"), then NFC. A cases.Caser is
 // stateful and not safe for concurrent use, so each call builds its own.
+//
+// An all-ASCII name takes a fast path with the same result: the only ASCII
+// case foldings are A-Z to a-z, and ASCII text is already NFC. Listings and
+// scans fold every name, so this avoids two transformer allocations per name.
 func foldName(s string) string {
+	if isASCII(s) {
+		return strings.ToLower(s)
+	}
 	return norm.NFC.String(cases.Fold().String(s))
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // Eligible reports whether a directory entry may appear in listings,

@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -157,5 +158,28 @@ func TestSigningWarnings(t *testing.T) {
 				t.Fatalf("warnings = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// oneByte returns a single byte per Read call.
+type oneByte struct{ r io.Reader }
+
+func (o oneByte) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return o.r.Read(p[:1])
+}
+
+func TestReadKeyFileShortReads(t *testing.T) {
+	got, err := readKey(oneByte{strings.NewReader("untrusted comment: k\nsecretkeydata\n")}, 1024)
+	if err != nil || string(got) != "untrusted comment: k\nsecretkeydata\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := readKey(oneByte{strings.NewReader(strings.Repeat("a", 11))}, 10); err == nil {
+		t.Fatal("oversize accepted")
+	}
+	if got, err := readKey(strings.NewReader(strings.Repeat("a", 10)), 10); err != nil || len(got) != 10 {
+		t.Fatalf("exact max: %d, %v", len(got), err)
 	}
 }

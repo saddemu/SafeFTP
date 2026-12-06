@@ -9,7 +9,7 @@
 {{template "table-head" $.Chrome}}
 <tbody>
 {{range $g.Hits}}<tr class="row file">
-<td><a class="name" href="{{.Href}}" title="{{.Prefix}}{{range .Segments}}{{.Text}}{{end}}"><bdi><span class="dir">{{.Prefix}}</span>{{range .Segments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></a></td>
+<td><a class="name" href="{{.Href}}" title="{{showBidi .Prefix}}{{range .Segments}}{{showBidi .Text}}{{end}}"><bdi><span class="dir">{{showBidi .Prefix}}</span>{{range .Segments}}{{if .Hit}}<mark>{{showBidi .Text}}</mark>{{else}}{{showBidi .Text}}{{end}}{{end}}</bdi></a></td>
 {{template "row-tail" rowCtx .Row $.Chrome}}
 </tr>
 {{end}}</tbody>

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/saddemu/safeftp/internal/errkind"
 	"github.com/saddemu/safeftp/internal/fsid"
 	"github.com/saddemu/safeftp/internal/resolve"
 )
@@ -212,13 +213,17 @@ func (h *Hasher) Stop(ctx context.Context) error {
 
 func (h *Hasher) worker() {
 	defer h.wg.Done()
+	// One read buffer per worker, reused for every file it hashes (M-03): a
+	// fresh 1 MiB buffer per file made a first pass over many small files
+	// allocate far faster than the GC could collect under GOMEMLIMIT.
+	buf := make([]byte, hashChunk)
 	for {
 		h.mu.Lock()
 		if len(h.queue) == 0 || h.ctx.Err() != nil {
 			h.mu.Unlock()
 			// Drained (or stopping): persist before declaring idle.
 			if err := h.c.Save(); err != nil {
-				h.log.Warn("hash cache save failed", "err", err)
+				h.log.Warn("hash cache save failed", "err", errkind.Kind(err))
 			}
 			h.mu.Lock()
 			if len(h.queue) > 0 && h.ctx.Err() == nil {
@@ -244,7 +249,7 @@ func (h *Hasher) worker() {
 		h.running[k] = true
 		h.mu.Unlock()
 
-		requeue := h.process(j)
+		requeue := h.process(j, buf)
 
 		h.mu.Lock()
 		delete(h.running, k)
@@ -369,9 +374,10 @@ func OpenRegular(res *resolve.Resolver, section, source, rel string) (*os.File, 
 	return f, nil
 }
 
-// process hashes one file. It reports whether the job should be re-queued
-// because the file changed while it was read.
-func (h *Hasher) process(j Job) (requeue bool) {
+// process hashes one file, reading through buf (the worker's buffer). It
+// reports whether the job should be re-queued because the file changed
+// while it was read.
+func (h *Hasher) process(j Job, buf []byte) (requeue bool) {
 	key := j.Key()
 	root, ok := h.res.Root(j.Section, j.Source)
 	if !ok {
@@ -399,7 +405,7 @@ func (h *Hasher) process(j Job) (requeue bool) {
 			h.c.Delete(key)
 			h.removeCheckpoint(key)
 		default:
-			h.log.Debug("hash: open failed", "key", key, "err", err)
+			h.log.Debug("hash: open failed", "key", key, "err", errkind.Kind(err))
 		}
 		return false
 	}
@@ -409,7 +415,7 @@ func (h *Hasher) process(j Job) (requeue bool) {
 	start := h.o.Wall()
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
-		h.log.Debug("hash: not a regular file", "key", key, "err", err)
+		h.log.Debug("hash: not a regular file", "key", key, "err", errkind.Kind(err))
 		return false
 	}
 	// The path must still name the file that was checked: a symlink or FIFO
@@ -435,11 +441,10 @@ func (h *Hasher) process(j Job) (requeue bool) {
 				h.o.onResume(key, off)
 			}
 		} else {
-			h.log.Warn("checkpoint unusable, starting over", "key", key, "err", err)
+			h.log.Warn("checkpoint unusable, starting over", "key", key, "err", errkind.Kind(err))
 		}
 	}
 
-	buf := make([]byte, hashChunk)
 	var sinceCkpt, lastCkpt int64
 	lastCkpt = -1
 	for {
@@ -466,7 +471,7 @@ func (h *Hasher) process(j Job) (requeue bool) {
 			if errors.Is(rerr, fs.ErrPermission) {
 				h.markUnreadable(key)
 			}
-			h.log.Debug("hash: read failed", "key", key, "err", rerr)
+			h.log.Debug("hash: read failed", "key", key, "err", errkind.Kind(rerr))
 			return false
 		}
 		if h.ctx.Err() != nil {
@@ -488,7 +493,7 @@ func racy(newest int64, start, hi time.Time) bool {
 func (h *Hasher) finish(f *os.File, key string, before fsid.ID, read int64, dig hash.Hash, start time.Time) bool {
 	fi, err := f.Stat()
 	if err != nil {
-		h.log.Debug("hash: fstat after read failed", "key", key, "err", err)
+		h.log.Debug("hash: fstat after read failed", "key", key, "err", errkind.Kind(err))
 		return false
 	}
 	after := fsid.Of(fi)
@@ -535,7 +540,7 @@ func (h *Hasher) maybeSave() {
 	h.mu.Unlock()
 	if due {
 		if err := h.c.Save(); err != nil {
-			h.log.Warn("hash cache save failed", "err", err)
+			h.log.Warn("hash cache save failed", "err", errkind.Kind(err))
 		}
 	}
 }
@@ -560,7 +565,7 @@ func (h *Hasher) removeCheckpoint(key string) {
 		return
 	}
 	if err := os.Remove(h.ckptPath(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		h.log.Warn("checkpoint remove failed", "key", key, "err", err)
+		h.log.Warn("checkpoint remove failed", "key", key, "err", errkind.Kind(err))
 	}
 }
 
@@ -574,11 +579,11 @@ func (h *Hasher) saveCheckpoint(key string, id fsid.ID, off int64, dig hash.Hash
 	}
 	state, err := m.MarshalBinary()
 	if err != nil {
-		h.log.Warn("checkpoint marshal failed", "key", key, "err", err)
+		h.log.Warn("checkpoint marshal failed", "key", key, "err", errkind.Kind(err))
 		return
 	}
 	if err := h.writeCheckpoint(key, checkpoint{Dev: id.Dev, Ino: id.Ino, Size: id.Size, MtimeNS: id.MtimeNS, Offset: off, State: state}); err != nil {
-		h.log.Warn("checkpoint write failed", "key", key, "err", err)
+		h.log.Warn("checkpoint write failed", "key", key, "err", errkind.Kind(err))
 	}
 }
 

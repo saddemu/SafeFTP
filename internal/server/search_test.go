@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"net/url"
@@ -86,8 +87,17 @@ func TestSearchHTML(t *testing.T) {
 		}
 	}
 	it := f.do("GET", "/-/search?q=deb", "Accept-Language", "it").Body.String()
-	if !strings.Contains(it, "1 risultato</p>") {
-		t.Errorf("italian page:\n%s", it)
+	for _, want := range []string{
+		`<html lang="it"`, "1 risultato</p>", "Cerca file", "Ricerca",
+	} {
+		if !strings.Contains(it, want) {
+			t.Errorf("italian page lacks %q:\n%s", want, it)
+		}
+	}
+	for _, english := range []string{"1 result</p>", "Search files"} {
+		if strings.Contains(it, english) {
+			t.Errorf("italian page still has the English %q", english)
+		}
 	}
 	// An escaped path segment in href, a plain one in the display path.
 	pct := f.do("GET", "/-/search?q=a%25b").Body.String()
@@ -398,5 +408,27 @@ func TestSearchQueryLogging(t *testing.T) {
 		if got != want[i] {
 			t.Errorf("%s: q = %v, want %v", reqs[i], got, want[i])
 		}
+	}
+}
+
+// A failure to encode the JSON answer sends the generic 500 page in the
+// negotiated language (writeErrorLang), not the default one.
+func TestSearchJSONMarshalFailureLang(t *testing.T) {
+	f := newFixture(t)
+	withIndex(f)
+	f.s.marshalJSON = func(any) ([]byte, error) { return nil, errors.New("boom") }
+	rec := f.do("GET", "/-/api/search?q=deb", "Accept-Language", "it")
+	if rec.Code != 500 {
+		t.Fatalf("status %d, want 500", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "Errore interno del server") {
+		t.Errorf("500 page is not Italian:\n%s", body)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q", got)
+	}
+	en := f.do("GET", "/-/api/search?q=deb")
+	if en.Code != 500 || !strings.Contains(en.Body.String(), "Internal server error") {
+		t.Errorf("default language: %d %q", en.Code, en.Body.String())
 	}
 }

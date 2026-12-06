@@ -13,12 +13,17 @@ import (
 	"github.com/saddemu/safeftp/internal/resolve"
 )
 
+// downloadRetryAfter is the Retry-After (seconds) of a download 429.
+const downloadRetryAfter = "5"
+
 // download serves a resolved regular file with http.ServeContent, which
 // brings Range, If-Range, HEAD, 304 and sendfile.
 func (s *server) download(w http.ResponseWriter, r *http.Request, t resolve.Target) {
 	release, ok := s.dl.Acquire(stateFrom(r).key)
 	if !ok {
-		s.writeError(w, r, http.StatusTooManyRequests, "Retry-After", "1")
+		// A slot frees only when a transfer ends: a longer Retry-After keeps
+		// download managers from retrying in a tight loop.
+		s.writeError(w, r, http.StatusTooManyRequests, "Retry-After", downloadRetryAfter)
 		return
 	}
 	// Released on every exit path, panics included.
@@ -53,7 +58,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request, t resolve.Targ
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream") // set first: stops sniffing
 	h.Set("Content-Disposition", ContentDisposition(t.Rel[len(t.Rel)-1]))
-	h.Set("Etag", StrongETag(fi))
+	h.Set("Etag", StrongETag(s.etagKey, fi))
 	h.Set("Cache-Control", "no-cache")
 	if s.cache != nil {
 		// Only for the exact stat tuple of the opened file (Lookup, never

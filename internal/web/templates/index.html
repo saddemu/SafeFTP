@@ -1,6 +1,6 @@
 {{define "title"}}{{if .Title}}{{.Title}} — {{end}}{{.SiteName}}{{end}}
 {{define "content"}}<div class="heading">
-<h1 id="title" class="crumbs">{{range $i, $c := .Crumbs}}{{if eq $i 0}}<a href="{{$c.Href}}"><span class="vh">{{$.SiteName}}</span><span aria-hidden="true">/</span></a>{{else}} <a href="{{$c.Href}}"><bdi>{{$c.Name}}</bdi></a> <span class="sep" aria-hidden="true">/</span>{{end}}{{end}}</h1>
+<h1 id="title" class="crumbs">{{range $i, $c := .Crumbs}}{{if eq $i 0}}<a href="{{$c.Href}}"><span class="vh">{{$.SiteName}}</span><span aria-hidden="true">/</span></a>{{else}} <a href="{{$c.Href}}"><bdi>{{showBidi $c.Name}}</bdi></a> <span class="sep" aria-hidden="true">/</span>{{end}}{{end}}</h1>
 <p class="count">{{.L.N "items" .Total}}</p>
 </div>
 <section class="table-wrap" tabindex="0" aria-labelledby="title">
@@ -8,7 +8,7 @@
 {{template "table-head" .Chrome}}
 <tbody>
 {{range .Rows}}<tr class="row {{if .Dir}}dir{{else}}file{{end}}">
-<td><a class="name" href="{{.Href}}" title="{{.Name}}"><bdi>{{.Name}}</bdi>{{if .Dir}}/{{end}}</a></td>
+<td><a class="name" href="{{.Href}}" title="{{showBidi .Name}}"><bdi>{{showBidi .Name}}</bdi>{{if .Dir}}/{{end}}</a></td>
 {{template "row-tail" rowCtx . $.Chrome}}
 </tr>
 {{end}}</tbody>

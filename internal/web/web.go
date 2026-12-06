@@ -126,15 +126,43 @@ type Renderer struct {
 	assets *Assets
 }
 
-// StripBidi removes the explicit bidi formatting controls U+202A-U+202E and
-// U+2066-U+2069, which would reorder surrounding text such as a tab title.
+// StripBidi removes the bidi controls of isBidiControl (marks, embeddings,
+// overrides and isolates), which would reorder surrounding text such as a
+// tab title.
 func StripBidi(s string) string {
 	return strings.Map(func(r rune) rune {
-		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+		if isBidiControl(r) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// isBidiControl reports the invisible bidi controls that can reorder a name
+// from inside its <bdi> isolate: LRM, RLM, ALM, the embeddings and overrides
+// U+202A-U+202E and the isolates U+2066-U+2069.
+func isBidiControl(r rune) bool {
+	return r == 0x200E || r == 0x200F || r == 0x061C ||
+		(r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
+}
+
+// ShowBidi makes the bidi controls in a displayed name visible as
+// "⟨U+202E⟩", so "invoice\u202efdp.exe" cannot pass for "invoiceexe.pdf"
+// (L-02). <bdi> only stops a name from reordering the text around it. Use
+// it for text, never for hrefs, which keep the real name.
+func ShowBidi(s string) string {
+	if strings.IndexFunc(s, isBidiControl) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if isBidiControl(r) {
+			fmt.Fprintf(&b, "⟨U+%04X⟩", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (r *Renderer) funcs() template.FuncMap {
@@ -147,6 +175,7 @@ func (r *Renderer) funcs() template.FuncMap {
 			return u, nil
 		},
 		"stripBidi":    StripBidi,
+		"showBidi":     ShowBidi,
 		"humanSize":    HumanSize,
 		"isoTime":      isoTime,
 		"pathEscape":   url.PathEscape,

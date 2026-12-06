@@ -32,9 +32,10 @@ services:
     pids_limit: 256
     # Sized for the ~1,000-file design point. The in-memory index costs about
     # 0.4 KB per file; for a large tree raise BOTH values together, keeping
-    # GOMEMLIMIT roughly 20% below mem_limit. At the 200,000-file cap a
-    # rescan peaks around 150 MB of index, e.g. mem_limit: 384m with
-    # GOMEMLIMIT=320MiB.
+    # GOMEMLIMIT roughly 20% below mem_limit. Near the 200,000-file cap use
+    # mem_limit: 512m with GOMEMLIMIT=400MiB; 384m / 320MiB is the measured
+    # minimum (200,000 files, 30 s rescans: anon peak 300.9 MiB; see
+    # docs/benchmarks.md).
     mem_limit: 128m
     memswap_limit: 128m
     cpus: 1.0

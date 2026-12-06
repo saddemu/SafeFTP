@@ -1,10 +1,11 @@
 import { expect, test } from "./fixtures";
 
-const RLO = "‮";
-const BIDI = `${RLO}evil.txt`;
+// L-02: bidi controls are shown as ⟨U+202E⟩, never applied; hrefs keep them.
+const BIDI = "⟨U+202E⟩evil.txt";
+const SPOOF_SHOWN = "invoice⟨U+202E⟩fdp.exe";
 const LONG = `${"a".repeat(251)}.txt`;
 
-test("the U+202E name is isolated in bdi and the row stays left-to-right", async ({
+test("the U+202E name is shown visibly in bdi and the row stays left-to-right", async ({
 	page,
 }) => {
 	await page.goto("/media/films/");
@@ -12,6 +13,7 @@ test("the U+202E name is isolated in bdi and the row stays left-to-right", async
 	const name = row.locator("a.name");
 	await expect(name.locator("bdi")).toHaveText(BIDI);
 	await expect(name).toHaveAttribute("title", BIDI);
+	await expect(name).toHaveAttribute("href", "./%E2%80%AEevil.txt");
 	// Every accessible name that carries the file name isolates it too.
 	await expect(row.locator("a.dl .vh bdi")).toHaveText(BIDI);
 	await expect(row.locator("a.copy .vh bdi")).toHaveText(BIDI);
@@ -66,4 +68,24 @@ test("markup-like names render as literal text", async ({ page }) => {
 	expect(await script.evaluate((el) => el.textContent)).toBe('a"b<script>.txt');
 	await expect(script).toHaveAttribute("title", 'a"b<script>.txt');
 	await expect(page.locator("tbody script")).toHaveCount(0);
+});
+
+test("an RLO-spoofed .exe is displayed with its override visible", async ({
+	page,
+}) => {
+	await page.goto("/media/films/");
+	const name = page.locator("a.name", { hasText: "invoice" });
+	await expect(name.locator("bdi")).toHaveText(SPOOF_SHOWN);
+	await expect(name).toHaveAttribute("title", SPOOF_SHOWN);
+	await expect(name).toHaveAttribute("href", "./invoice%E2%80%AEfdp.exe");
+	expect(await name.evaluate((el) => el.textContent)).not.toContain("\u202e");
+	// The visible text really ends in ".exe" (no reordering inside the bdi).
+	const text = await name.locator("bdi").evaluate((el) => el.textContent);
+	expect(text?.endsWith("fdp.exe")).toBe(true);
+	// The download still gets the real name.
+	const res = await page.request.get("/media/films/invoice%E2%80%AEfdp.exe");
+	expect(res.status()).toBe(200);
+	expect(res.headers()["content-disposition"]).toContain(
+		"filename*=UTF-8''invoice%E2%80%AEfdp.exe",
+	);
 });
