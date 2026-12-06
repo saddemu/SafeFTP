@@ -49,9 +49,21 @@ printf 'x\n' >"$fixture/sub/x.txt"
 
 minisign -G -W -p "$tmp/pub" -s "$tmp/sec" >/dev/null
 
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+(cd "$root" && go build -o "$tmp/safeftp" ./cmd/safeftp)
+# The hasher skips files modified within 2 s of hashing ("racily clean"); the
+# fixture was just written and ctime cannot be backdated, so let it age first.
+sleep 3
 
-cat >"$tmp/config.yaml" <<YAML
+# The config validator rejects port 0, so a free port is picked up front and the
+# bind is the real arbiter: if another process took it in between, the server
+# exits with "address already in use" and the start is retried on a new port.
+pick_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+start_server() {
+  port=$(pick_port)
+  cat >"$tmp/config.yaml" <<YAML
 site_name: Interop
 base_url: https://files.example.com
 listen: 127.0.0.1:$port
@@ -64,30 +76,39 @@ sections:
 signing:
   key_file: $tmp/sec
 YAML
+  "$tmp/safeftp" serve -config "$tmp/config.yaml" >"$tmp/server.log" 2>&1 &
+  server_pid=$!
+}
 
-(cd "$root" && go build -o "$tmp/safeftp" ./cmd/safeftp)
-# The hasher skips files modified within 2 s of hashing ("racily clean"); the
-# fixture was just written and ctime cannot be backdated, so let it age first.
-sleep 3
-"$tmp/safeftp" serve -config "$tmp/config.yaml" >"$tmp/server.log" 2>&1 &
-server_pid=$!
-
-base=http://127.0.0.1:$port/-/sums/docs/main
+base=
 ok=
-for _ in $(seq 1 100); do
-  if ! kill -0 "$server_pid" 2>/dev/null; then
-    echo "minisign-interop: FAIL: server exited early" >&2
-    sed 's/^/  server: /' "$tmp/server.log" >&2
-    exit 1
-  fi
-  code=$(curl -s --max-time 10 -o "$tmp/out/SHA256SUMS" -w '%{http_code}' "$base/SHA256SUMS" || true)
-  if [ "$code" = 200 ]; then
-    ok=1
-    break
-  fi
-  sleep 0.2
+code=
+for attempt in 1 2 3 4 5; do
+  start_server
+  base=http://127.0.0.1:$port/-/sums/docs/main
+  retry=
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+      wait "$server_pid" 2>/dev/null || true
+      server_pid=
+      if grep -q 'address already in use' "$tmp/server.log"; then
+        retry=1
+        break
+      fi
+      echo "minisign-interop: FAIL: server exited early" >&2
+      sed 's/^/  server: /' "$tmp/server.log" >&2
+      exit 1
+    fi
+    code=$(curl -s --max-time 10 -o "$tmp/out/SHA256SUMS" -w '%{http_code}' "$base/SHA256SUMS" || true)
+    if [ "$code" = 200 ]; then
+      ok=1
+      break
+    fi
+    sleep 0.2
+  done
+  [ -z "$retry" ] && break
 done
-[ -n "$ok" ] || { echo "minisign-interop: FAIL: SHA256SUMS not ready (last status $code)" >&2; exit 1; }
+[ -n "$ok" ] || { echo "minisign-interop: FAIL: SHA256SUMS not ready (last status ${code:-none})" >&2; exit 1; }
 
 curl -sf --max-time 10 -o "$tmp/out/SHA256SUMS.minisig" "$base/SHA256SUMS.minisig"
 
