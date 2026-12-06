@@ -1,7 +1,7 @@
 # SafeFTP — Security review, December 2026
 
-Status: **review complete; every Medium and Low finding is fixed**, M-01 pending its Linux
-verification by `scripts/nginx-check.sh` (M7 Task 9). The
+Status: **review complete; every Medium and Low finding is fixed**; M-01 verified on Linux
+by `scripts/nginx-check.sh` in CI (M7 Task 9). The
 Status column of the findings table and the **Resolution** paragraph under each finding
 record what was done: fixed (with file:line in the tree that contains the fixes), accepted
 (with the reason), or deferred to the owner. Sections 2 and 4 to 8 describe the tree as it
@@ -105,7 +105,7 @@ served tree); **Info** hardening, documentation drift or hygiene.
 
 | ID | Severity | Title | Status |
 |---|---|---|---|
-| M-01 | Medium | Stalled readers exhaust the global download slots for up to an hour | Fixed (pending Linux verification by nginx-check.sh): `examples/nginx.conf.example:128` (`send_timeout 60s`), `:32` and `:131` (`limit_conn` 32 per address), `scripts/nginx-check.sh:148-156` (enforced statically) and `:367` (live stalled-client check, not yet run); `internal/server/limits.go:147` (per-/48 aggregate); `internal/server/handlers_download.go:26` (`Retry-After: 5`). App watchdog accepted as not done (see Resolution) |
+| M-01 | Medium | Stalled readers exhaust the global download slots for up to an hour | Fixed (verified on Linux by nginx-check.sh in CI): `examples/nginx.conf.example:128` (`send_timeout 60s`), `:32` and `:131` (`limit_conn` 32 per address), `scripts/nginx-check.sh:148-156` (enforced statically) and `:367` (live stalled-client check, not yet run); `internal/server/limits.go:147` (per-/48 aggregate); `internal/server/handlers_download.go:26` (`Retry-After: 5`). App watchdog accepted as not done (see Resolution) |
 | M-02 | Medium | Unbounded concurrent listing/sums work: memory and CPU amplification | Fixed: `internal/server/work.go:21,28` (global work slots) used at `handlers_tree.go:135-141` (released on panic too), `search.go:132`, `sums.go:85`; `internal/listing/listing.go:141` (compact records); `internal/resolve/resolver.go:257` (ASCII fold) |
 | M-03 | Medium | Hasher allocates a 1 MiB buffer per file: heap far above `GOMEMLIMIT` on a first pass over many small files | Fixed: `internal/integrity/hasher.go:219` (one buffer per worker), passed at `:252` |
 | L-01 | Low | Download ETag reveals device and inode numbers and is unstable across remounts | Fixed: `internal/server/etag.go:21`, `internal/server/download_headers.go:203`, `internal/integrity/etagkey.go:35`, `cmd/safeftp/serve.go:146` |
@@ -198,14 +198,15 @@ from a ninth address.
   say so, and the threat model no longer lists TCP keepalive.
 - Tests: `TestDownloadLimiterIPv6Prefix48`, `TestDownloadSlotsIPv6Aggregate48`, the
   `Retry-After` assertions in `TestDownloadSlots*` and the attack corpus slot cases.
-- **Pending Linux verification.** The re-review found that nginx on a BSD/macOS TCP stack
+- **Linux verification.** The re-review found that nginx on a BSD/macOS TCP stack
   does not fire `send_timeout` for a stalled reader: zero-window persist probes count as
   progress and re-arm the timer (reproduced: a slot held for 143 s with `send_timeout 60s`).
   `scripts/nginx-check.sh` step 12 now checks it live on Linux (nginx in a container, a
   temp copy with `send_timeout 5s` and `downloads_per_ip: 1`): a TLS client requests the
   50 MB file and stops reading, a HEAD probe from the same address must get `429` while the
   stall holds the slot and `200` within `send_timeout` + 15 s, with the stalled client still
-  connected. The check has not run yet (Docker was unavailable when it was written). README,
+  connected. The first CI run of the `container` job (PR #11) passed it: the stalled
+  client was dropped by `send_timeout 5s` and the slot was free again after 6 s. README,
   threat model R3 and the nginx example state that Linux is the supported host for nginx.
 
 ### M-02 — Unbounded concurrent listing/sums work: memory and CPU amplification (Medium)
