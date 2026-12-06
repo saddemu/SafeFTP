@@ -1,6 +1,7 @@
 package search
 
 import (
+	"container/heap"
 	"sort"
 	"strings"
 	"time"
@@ -121,41 +122,75 @@ type match struct {
 	nameMatch bool
 }
 
+// before reports whether a sorts ahead of b: (section order, section name,
+// name match first, Rel, Source). Two distinct matches never tie on all of
+// these keys: a path is unique per section, source and Rel.
+func before(a, b match) bool {
+	switch {
+	case a.e.rank != b.e.rank:
+		return a.e.rank < b.e.rank
+	case a.e.doc.Section != b.e.doc.Section:
+		return a.e.doc.Section < b.e.doc.Section
+	case a.nameMatch != b.nameMatch:
+		return a.nameMatch
+	case a.e.doc.Rel != b.e.doc.Rel:
+		return a.e.doc.Rel < b.e.doc.Rel
+	}
+	return a.e.doc.Source < b.e.doc.Source
+}
+
+// worstHeap is a max-heap under before: the root is the match that sorts
+// last among the kept ones, so it is the first to be evicted.
+type worstHeap []match
+
+func (h worstHeap) Len() int           { return len(h) }
+func (h worstHeap) Less(i, j int) bool { return before(h[j], h[i]) }
+func (h worstHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *worstHeap) Push(x any)        { *h = append(*h, x.(match)) }
+func (h *worstHeap) Pop() any {
+	old := *h
+	m := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return m
+}
+
 // Search returns docs whose folded Rel contains every token, ordered by
-// (section order, name match first, Rel, Source), capped at limit hits.
+// (section order, name match first, Rel, Source), capped at limit hits. Only
+// the best limit matches are kept (bounded heap), so a broad query over a
+// large index does not sort every match.
 func (ix *Index) Search(q Query, limit int) Result {
 	if len(q.Tokens) == 0 {
 		return Result{}
 	}
-	var ms []match
-	for i := range ix.entries {
-		e := &ix.entries[i]
-		if containsAll(e.foldedRel, q.Tokens) {
-			ms = append(ms, match{e, containsAll(e.foldedName, q.Tokens)})
-		}
-	}
-	sort.Slice(ms, func(i, j int) bool {
-		a, b := ms[i], ms[j]
-		switch {
-		case a.e.rank != b.e.rank:
-			return a.e.rank < b.e.rank
-		case a.e.doc.Section != b.e.doc.Section:
-			return a.e.doc.Section < b.e.doc.Section
-		case a.nameMatch != b.nameMatch:
-			return a.nameMatch
-		case a.e.doc.Rel != b.e.doc.Rel:
-			return a.e.doc.Rel < b.e.doc.Rel
-		}
-		return a.e.doc.Source < b.e.doc.Source
-	})
 	if limit < 0 {
 		limit = 0
 	}
-	res := Result{Total: len(ms), Truncated: len(ms) > limit}
-	if len(ms) > limit {
-		ms = ms[:limit]
+	var top worstHeap
+	if limit > 0 {
+		top = make(worstHeap, 0, min(limit, len(ix.entries)))
 	}
-	for _, m := range ms {
+	total := 0
+	for i := range ix.entries {
+		e := &ix.entries[i]
+		if !containsAll(e.foldedRel, q.Tokens) {
+			continue
+		}
+		total++
+		if limit == 0 {
+			continue
+		}
+		m := match{e, containsAll(e.foldedName, q.Tokens)}
+		switch {
+		case len(top) < limit:
+			heap.Push(&top, m)
+		case before(m, top[0]):
+			top[0] = m
+			heap.Fix(&top, 0)
+		}
+	}
+	sort.Slice(top, func(i, j int) bool { return before(top[i], top[j]) })
+	res := Result{Total: total, Truncated: total > limit}
+	for _, m := range top {
 		h := Hit{Doc: m.e.doc, Segments: segments(m.e, q.Tokens)}
 		if n := len(res.Groups); n > 0 && res.Groups[n-1].Section == m.e.doc.Section {
 			res.Groups[n-1].Hits = append(res.Groups[n-1].Hits, h)

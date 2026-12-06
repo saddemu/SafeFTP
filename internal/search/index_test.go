@@ -2,7 +2,9 @@ package search
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -268,6 +270,86 @@ func TestBackNilForOneToOneFolds(t *testing.T) {
 		}
 		if !reflect.DeepEqual(hits, c.hits) {
 			t.Errorf("%q/%q: hits %q, want %q", c.rel, c.q, hits, c.hits)
+		}
+	}
+}
+
+// searchReference is the original implementation: collect every match, sort
+// them all, truncate, then group by section.
+func searchReference(ix *Index, q Query, limit int) Result {
+	if len(q.Tokens) == 0 {
+		return Result{}
+	}
+	var ms []match
+	for i := range ix.entries {
+		e := &ix.entries[i]
+		if containsAll(e.foldedRel, q.Tokens) {
+			ms = append(ms, match{e, containsAll(e.foldedName, q.Tokens)})
+		}
+	}
+	sort.Slice(ms, func(i, j int) bool {
+		a, b := ms[i], ms[j]
+		switch {
+		case a.e.rank != b.e.rank:
+			return a.e.rank < b.e.rank
+		case a.e.doc.Section != b.e.doc.Section:
+			return a.e.doc.Section < b.e.doc.Section
+		case a.nameMatch != b.nameMatch:
+			return a.nameMatch
+		case a.e.doc.Rel != b.e.doc.Rel:
+			return a.e.doc.Rel < b.e.doc.Rel
+		}
+		return a.e.doc.Source < b.e.doc.Source
+	})
+	if limit < 0 {
+		limit = 0
+	}
+	res := Result{Total: len(ms), Truncated: len(ms) > limit}
+	if len(ms) > limit {
+		ms = ms[:limit]
+	}
+	for _, m := range ms {
+		h := Hit{Doc: m.e.doc, Segments: segments(m.e, q.Tokens)}
+		if n := len(res.Groups); n > 0 && res.Groups[n-1].Section == m.e.doc.Section {
+			res.Groups[n-1].Hits = append(res.Groups[n-1].Hits, h)
+			continue
+		}
+		res.Groups = append(res.Groups, Group{Section: m.e.doc.Section, Hits: []Hit{h}})
+	}
+	return res
+}
+
+func TestSearchMatchesReference(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(7, 11)) //nolint:gosec // deterministic test data, not security
+	words := []string{"alpha", "beta", "gamma", "delta", "Café", "ISO", "linux", "debian", "x", "doc"}
+	sections := []string{"iso", "media", "docs", "zeta", "other"}
+	sources := []string{"s1", "s2", "s3"}
+	docs := make([]Doc, 5000)
+	for i := range docs {
+		// Few distinct names and sources so duplicates (same Rel, different
+		// Source or Section) are common.
+		rel := words[rng.IntN(len(words))] + "/" + words[rng.IntN(len(words))] + "-" + fmt.Sprint(rng.IntN(40))
+		if rng.IntN(3) == 0 {
+			rel = words[rng.IntN(len(words))] + "-" + fmt.Sprint(rng.IntN(40)) + ".bin"
+		}
+		docs[i] = mkDoc(sections[rng.IntN(len(sections))], sources[rng.IntN(len(sources))], rel)
+	}
+	// "zeta" and "other" are left out of the order: they sort after, by name.
+	ix := NewIndex(docs, []string{"iso", "media", "docs"})
+	frags := []string{"a", "al", "be", "ga", "caf", "iso", "lin", "deb", "x", "doc", "-1", "/", ".bin", "4"}
+	for range 300 {
+		n := 1 + rng.IntN(3)
+		toks := make([]string, n)
+		for i := range toks {
+			toks[i] = frags[rng.IntN(len(frags))]
+		}
+		q := Query{Raw: strings.Join(toks, " "), Tokens: toks}
+		for _, l := range []int{0, 1, 7, 200} {
+			got, want := ix.Search(q, l), searchReference(ix, q, l)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("query %q limit %d: heap %+v != reference %+v", q.Raw, l, got, want)
+			}
 		}
 	}
 }

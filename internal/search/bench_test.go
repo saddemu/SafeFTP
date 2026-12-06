@@ -62,3 +62,15 @@ func BenchmarkIndexMemory(b *testing.B) {
 		runtime.KeepAlive(ix)
 	}
 }
+
+// BenchmarkSearchBroad200k is a broad query ("a" matches nearly every doc)
+// over 200k docs: the cost is selecting the top 200 of ~all matches.
+func BenchmarkSearchBroad200k(b *testing.B) {
+	ix := NewIndex(genDocs(200000), []string{"sec0", "sec1", "sec2", "sec3"})
+	q := Query{Raw: "a", Tokens: []string{"a"}} // ParseQuery rejects one rune
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ix.Search(q, 200)
+	}
+}
