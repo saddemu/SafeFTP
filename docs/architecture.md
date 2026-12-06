@@ -124,8 +124,13 @@ millisecond-range directory walk, and directory streaming or on-disk indexes are
 - No fsnotify. A filesystem watcher on bind mounts is unreliable and keeps kernel resources busy.
 - Go runtime: container-aware `GOMAXPROCS` (Go ≥ 1.25); compose sets `GOMEMLIMIT`
   slightly under the container memory limit.
-- Expected idle footprint: ~10–20 MB RSS and ~0% CPU. The README publishes **measured**
-  figures and recommended hardware from the M7 benchmarks.
+- Measured idle footprint (cgroup memory, which includes active page cache and kernel caches
+  charged to the container; Apple M4, Docker in the OrbStack VM, 300 s window, no requests):
+  1,000 files 8.6 MiB median / 16.1 MiB max; 50,000 files 57.5 / 83.0 MiB; 200,000 files 306.6 /
+  312.2 MiB (with `mem_limit` 384m, `GOMEMLIMIT` 320MiB). Mean CPU was 0.00 % in all three tiers
+  with rescans every hour (5.19 % at 200,000 files with rescans every 30 s). Raw tables and host
+  lines are in [benchmarks.md](benchmarks.md); the README derives the recommended hardware from
+  them.
 
 ### 3.2 URL space
 
@@ -195,8 +200,15 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
 - Sorted directories first, then case-insensitive name order. Paginated at `page_size`
   (default 500) via `?page=N`; invalid `page` values are a 404.
 - Read on demand, no cache. At this scale that is cheaper than keeping a cache coherent.
-- Weak `ETag` = hash of (build id, language, entries' name/size/mtime/hash-known),
-  `Cache-Control: no-cache` so clients revalidate and get `304`.
+  The directory is read in batches of 256 and only a compact record (name, sort key, size,
+  mtime) is kept per eligible entry, about 130 bytes of live heap per entry; each name is
+  lowered once for the sort and ASCII names skip the Unicode case-fold transformers.
+  Stat'ing only the requested page would save nothing: a directory opened through an
+  `os.Root` has every entry `lstat`ed by `ReadDir` itself (Go `os.newUnixDirent`).
+- Weak `ETag` = hash of (render salt: build, site, language, assets...; page number, page
+  size, total; each entry's name, directory flag, size and mtime). Nothing rendered depends
+  on hash state. `Cache-Control: no-cache` so clients revalidate and get `304`; a `304` costs
+  the same directory read as a `200`.
 
 ### 3.5 Downloads
 
@@ -206,11 +218,23 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
 - `Content-Disposition: attachment; filename="<ascii-fallback>"; filename*=UTF-8''<pct-encoded>`.
   The fallback keeps `[A-Za-z0-9._ ()+-]` and replaces everything else with `_`.
 - **ETag (Deviation):** a strong ETag, always
-  `"<base64url(sha256(dev|ino|size|mtime_ns))[:22]>"`, which is stable for the file's
+  `"<base64url(HMAC-SHA-256(k, ino|size|mtime_ns))[:22]>"`, which is stable for the file's
   lifetime. The brief asked to switch to the content hash once known, but then the
   ETag would change while a client is mid-download. That breaks `If-Range`, and a
-  50 GB transfer restarts from zero. The content hash goes in `Repr-Digest` instead.
-  Hashing the inode tuple avoids disclosing inode numbers.
+  50 GB transfer restarts from zero. The content hash goes in `Repr-Digest` instead (and
+  the hash cache is keyed on the same stat tuple, so a hash-based ETag would not close the
+  R16 gap either).
+  - `k` is 32 random bytes in `<cache_dir>/etag.key` (mode 0600, created atomically at the
+    first start: temp file, fsync, rename, directory fsync). It is never logged. With the
+    key, a client that knows the size (`Content-Length`) and the mtime (`Last-Modified`)
+    cannot brute-force the inode from the ETag, which an unkeyed hash allowed in seconds for
+    files with whole-second mtimes (security review L-01).
+  - The device number is not an input: the URL already scopes the file to one source, and
+    network, overlay and btrfs filesystems get a new anonymous device number on remount,
+    which would change every ETag and restart `If-Range` resumes.
+  - Losing the key (a wiped cache volume) changes every ETag once, like a cache wipe. A key
+    file of the wrong size or type is replaced with a warning; an unreadable one stops the
+    server at startup rather than changing ETags on every restart.
 - `Repr-Digest: sha-256=:<base64>:` (RFC 9530) on `200`, `206` and `HEAD`, only when the
   cache has an entry whose full `(dev, ino, size, mtime_ns)` tuple equals the `fstat` of the
   file that was opened for this response. Otherwise the header is omitted.
@@ -232,7 +256,13 @@ Names with `"`, `<`, `>`, quotes or bidi controls are served, but always escaped
 - `html/template` only, pages: home, listing, search, error (single generic 404/405 page).
   Every template is parsed at startup from `embed.FS`; parse errors are fatal.
 - Filenames render inside `<bdi>` so bidi controls cannot reorder surrounding text;
-  `title` carries the full name (auto-escaped attribute context).
+  `title` carries the full name (auto-escaped attribute context). Inside the isolate an
+  override would still reverse the rest of the name (`invoice⟨U+202E⟩fdp.exe` shown as
+  `invoiceexe.pdf`), so every displayed copy of a name (link text, `title`, the visually
+  hidden labels, crumbs, search segments, and live search via `web/src/bidi.ts`) shows the
+  controls U+200E, U+200F, U+061C, U+202A–U+202E and U+2066–U+2069 as `⟨U+202E⟩`
+  (`web.ShowBidi`). Hrefs, `Content-Disposition` and the JSON API keep the real name
+  (security review L-02).
 - Accessible names (copy and download links) are visually hidden text containing the
   `<bdi>`-wrapped file name, not `aria-label`, so the name stays isolated for screen readers.
   `<title>` segments have bidi controls stripped and are wrapped in FSI/PDI. A skip link
@@ -346,9 +376,17 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
   deadline on HTML, search and sums requests. `listing.List` checks it cooperatively: before
   opening the directory, at entry 0 and every 64 entries. A blocking `ReadDir` on a stalled
   filesystem (for example a hung NFS mount under `/mnt/data`) is **not** interrupted; the
-  deadline only takes effect once it returns. `DeadlineExceeded` and `Canceled` give the
-  generic 503. A hung mount therefore holds the client connection past the deadline
-  (threat model R11): set nginx `proxy_read_timeout` and `proxy_connect_timeout`.
+  deadline only takes effect once it returns. `DeadlineExceeded` gives the generic 503 with
+  `Retry-After: 5` (the same value as a request that finds no free work slot, below); `Canceled`
+  gives the generic 503 without `Retry-After`. Only a `SHA256SUMS` that is still being hashed
+  answers `Retry-After: 30`. A hung mount therefore holds the client connection past the
+  deadline (threat model R11): set nginx `proxy_read_timeout` and `proxy_connect_timeout`.
+- **Work slots (M-02):** listings, search (HTML and JSON) and `SHA256SUMS` (and its
+  `.minisig`) take one of `max(8, 4 × GOMAXPROCS)` global slots after the per-IP token. The
+  wait is bounded by the same `handler_timeout` deadline; a request that gets no slot in time
+  is answered `503` with `Retry-After: 5`. The token bucket bounds how often one address
+  starts work; the slots bound how much runs at once, so peak memory is the slot count times
+  the per-request peak. A listing hung on a stalled mount keeps its slot (R11).
   Panics are no longer converted by `TimeoutHandler`, so they keep their stack.
 - Methods: `GET` and `HEAD` only; anything else gets `405` with `Allow: GET, HEAD` and the
   generic body. Requests with a body (`Content-Length > 0` or chunked) are rejected with 405 as well,
@@ -364,7 +402,9 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
 - Security headers on **every** response, downloads included:
   - the CSP from the brief, plus Trusted Types;
   - `X-Content-Type-Options`, `Referrer-Policy: no-referrer`;
-  - `Permissions-Policy`, with every feature disabled except `clipboard-write=(self)`;
+  - `Permissions-Policy`, disabling the listed features (accelerometer, camera,
+    geolocation, gyroscope, magnetometer, microphone, payment, usb, interest-cohort,
+    clipboard-read) and allowing only `clipboard-write=(self)`;
   - COOP and CORP `same-origin`;
   - `Strict-Transport-Security: max-age=63072000; includeSubDomains` when `hsts: true`.
 - **Client IP:** the TCP peer, unless the peer is inside `trusted_proxies` (CIDRs). In that case the
@@ -376,15 +416,21 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
   nginx's `real_ip_header` handles it and the app still sees a clean `X-Forwarded-For`.
   This removes one header from the attack surface.
 - **Limits** (all configurable):
-  - `limits.downloads_per_ip: 16` (enough for `aria2c -x16`);
+  - `limits.downloads_per_ip: 16` (room for `aria2c -x8 -s8` plus a second download);
+  - IPv6 /64s of one /48 share `2 × downloads_per_ip` download slots (no extra key), so one
+    allocation cannot hold the whole pool;
   - `limits.downloads_total: 128`;
   - `limits.html_rps: 10` with burst 20, token bucket per IP (IPv6: per /64), for pages, search and sums;
     the token is also charged on 301 and 404 responses, so probing costs the same as browsing;
   - `limits.max_ranges: 8`;
   - `page_size: 500`.
-  Exceeding a limit returns `429` with `Retry-After`. Idle limiter entries are evicted lazily;
-  a full scan that frees nothing backs off for 1 s (new keys are denied without scanning
-  meanwhile); a scan that frees entries does not back off. A flood of new keys cannot burn CPU.
+  Exceeding a limit returns `429` with `Retry-After` (the remaining wait for the token
+  bucket; a fixed 5 s for downloads, whose slots free only when a transfer ends). There is
+  no write timeout: a client that stops reading holds its download slot until the reverse
+  proxy's `send_timeout` (60 s in the example) drops it. A deployment without a proxy has
+  no such bound (threat model R3). A full limiter table evicts the least
+  recently seen of 64 sampled entries, so a new key is always admitted and a flood of new
+  keys costs constant CPU.
 - **Logging:** `slog` JSON to stderr. Access log fields: time, method, escaped path,
   status, bytes, duration, client IP (anonymised to /24 or /48 when `log.anonymize_ip: true`).
   User input is only ever a structured attribute, never part of the message string.
@@ -401,7 +447,9 @@ Tests are written first; the query parser and folding are fuzzed (`FuzzParseQuer
   is moved to `hashes.json.corrupt-<unix>` (with `-N` appended on a clash), a warning is
   logged, and the server starts with an empty cache.
 - **Hasher:**
-  - streams through `crypto/sha256`; workers, max and busy rates as in 3.1;
+  - streams through `crypto/sha256` with one 1 MiB read buffer per worker, reused for every
+    file (a buffer per file let a first pass over many small files outrun the GC, security
+    review M-03); workers, max and busy rates as in 3.1;
   - opens files safely: `Lstat` of every path component, `O_NONBLOCK`, `fstat` must say
     regular file, and `os.SameFile` against the checked inode;
   - compares the stat tuple before and after reading; if the file changed while it was
@@ -625,8 +673,11 @@ identify the public repository and are the only owner-specific strings allowed i
     - `proxy_buffering off`, `proxy_request_buffering off` and `proxy_max_temp_file_size 0`,
       so 50 GB files are never spooled to nginx temp files;
     - Range and `If-Range` pass-through;
-    - `proxy_connect_timeout 5s` and explicit long `proxy_read_timeout`, `proxy_send_timeout`
-      and `send_timeout` for slow, long transfers (R11);
+    - `proxy_connect_timeout 5s` and explicit long `proxy_read_timeout` and
+      `proxy_send_timeout` for long transfers (R11), and `send_timeout 60s` (time between two
+      writes, not a total), which drops clients that stop reading and frees their download
+      slots (R3);
+    - an active `limit_conn` of 32 concurrent requests per client address;
     - `proxy_set_header X-Forwarded-For $remote_addr`, which overwrites the header
       instead of appending to it;
     - `gzip off` for file paths;
@@ -663,7 +714,7 @@ is deliberately never used through its action (see the comment in `ci.yml`).
 | `codeql.yml` | push, PR, weekly | CodeQL `go` and `javascript-typescript` |
 | `scorecard.yml` | push to main, weekly | OpenSSF Scorecard, SARIF to code scanning, publish results |
 | `dependency-review.yml` | pull_request | fail on vulnerable or disallowed-license dependencies |
-| `release.yml` | tag `v*` | **verify** (read-only token): tag name validated and the tagged commit must be on `main`; lint and test; builds both architectures with the release flags (digest-pinned `moby/buildkit` in an ephemeral `docker-container` builder, `rewrite-timestamp=true`, `SOURCE_DATE_EPOCH` = tag commit time), content-checks each with `image-check`, computes the index digest without pushing, Trivy scan. **publish** (environment `release`, which requires the owner's manual approval): rebuilds without pushing and refuses to push unless it reproduces the index digest `verify` checked; pushes to GHCR; `cosign sign --recursive` (keyless, index and platform manifests); per-platform syft SPDX SBOMs attested to the platform digests (`actions/attest-sbom`); `actions/attest-build-provenance` on the index. Only `publish` has `packages: write`, `id-token: write` and `attestations: write`. No QEMU/binfmt (see section 6). |
+| `release.yml` | tag `v*` | **verify** (read-only token): tag name validated and the tagged commit must be on `main`; lint and test; builds both architectures with the release flags (digest-pinned `moby/buildkit` in an ephemeral `docker-container` builder, `rewrite-timestamp=true`, `SOURCE_DATE_EPOCH` = tag commit time), content-checks each with `image-check`, computes the index digest without pushing, Trivy scan of both architectures. **publish** (environment `release`, which requires the owner's manual approval): rebuilds without pushing and refuses to push unless it reproduces the index digest `verify` checked; pushes to GHCR by digest only (no tag); `cosign sign --recursive` (keyless, index and platform manifests); per-platform syft SPDX SBOMs attested to the platform digests and SLSA provenance on the index (`actions/attest`); only then `docker buildx imagetools create` adds the tags, each checked to resolve to the signed digest (`scripts/check-release-order.sh` guards this order in CI). `latest` moves only for the highest final semver tag, decided in `verify` and re-checked at tag time. Only `publish` has `packages: write`, `id-token: write` and `attestations: write`. No QEMU/binfmt (see section 6). |
 
 - **Dependabot** (native, no third-party app): gomod (root and tools), npm,
   docker, github-actions; weekly, grouped minor/patch. Picked over Renovate. It cannot see

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Published benchmark results (`docs/benchmarks.md`) and recommended hardware; `make bench-idle`
+  prints each tier as soon as it finishes.
 - Repository hygiene and community files.
 - CLI skeleton (`version` subcommand).
 - Strict config loading and validation.
@@ -93,3 +95,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Vary: Accept-Encoding`); downloads are never compressed.
 - The listing ETag now varies with the language and the rendering configuration.
 - Stricter `base_url` validation: userinfo, path/query/fragment, non-ASCII or percent-encoded hosts, IPv6 zones and out-of-range ports are rejected.
+- Listings read directories in batches and keep a compact record per entry (about 130 bytes
+  instead of about 360), lower each name once for the sort, and fold ASCII names without the
+  Unicode transformers.
+- Fuzz targets for configuration parsing, minisign key and signature parsing and hash-cache
+  loading (`make fuzz`).
+- The per-IP rate limiter, when full of live clients, evicts the least recently seen of a
+  random sample instead of denying every new client for a second.
+- `trusted_proxies` accepts single IP addresses as well as CIDRs; zoned addresses
+  (`fe80::1%eth0`) are rejected.
+- Search keeps only the best results while scanning (top-k) instead of collecting every match.
+- The release workflow pushes tags last, never moves `latest` backwards, scans arm64 images with
+  Trivy and uses `actions/attest`.
+- Errors in logs are reduced to a path-free kind (`internal/errkind`); no host path is logged.
+- Benchmarks, recommended hardware and the idle-footprint method are documented.
+
+### Fixed
+
+- The hash rate limiter now reaches its configured cap instead of settling below it.
+
+### Security
+
+Fixes from the December 2026 security review
+([docs/security-review-2026-12.md](docs/security-review-2026-12.md)).
+
+- At most `max(8, 4 × GOMAXPROCS)` listings, searches and `SHA256SUMS` requests run at once;
+  a request that gets no slot before `handler_timeout` is answered `503` with
+  `Retry-After: 5` (M-02: memory amplification by concurrent listings).
+- The IPv6 /64s of one /48 share `2 × downloads_per_ip` download slots, and a download `429`
+  carries `Retry-After: 5` instead of `1` (M-01).
+- `examples/nginx.conf.example`: `send_timeout 60s` instead of `1h`, so a client that stops
+  reading frees its download slot after a minute (M-01); an active `limit_conn` of 32
+  requests per client address. `scripts/nginx-check.sh` enforces both.
+- The download `ETag` is an HMAC of inode, size and mtime with a random key in
+  `<cache_dir>/etag.key` (0600), no longer an unkeyed hash that disclosed device and inode
+  numbers; the device is no longer an input, so remounts keep ETags (L-01). Upgrading
+  changes every download ETag once: an `If-Range` resume started before the upgrade restarts
+  from byte 0.
+- The hasher reuses one read buffer per worker instead of allocating 1 MiB per file, which
+  let a first hash pass over many small files grow the heap far past `GOMEMLIMIT` (M-03).
+- A handler that panics while holding a work slot gives the slot back.
+- `<title>` text also drops the bidi marks U+200E, U+200F and U+061C.
+- Bidi controls in file names are shown as `⟨U+202E⟩` in listings, tooltips, search and live
+  search, so an override cannot disguise `invoice⟨U+202E⟩fdp.exe` as a PDF (L-02).

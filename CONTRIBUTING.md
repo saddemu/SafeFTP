@@ -61,8 +61,12 @@ each pin in step):
 - `BUILDKIT_IMAGE` in the `Makefile` (the release workflow reads it through
   `make print-buildkit-image`), resolved with `docker buildx imagetools inspect`;
 - the Trivy image digest, which appears in both `ci.yml` and `release.yml` (keep them identical);
-- the helper images in `scripts/compose-smoke.sh` and `scripts/nginx-check.sh`, and the cosign
-  and syft versions with their hashes in `scripts/release-tools.sh`.
+- the helper images in `scripts/compose-smoke.sh` and `scripts/nginx-check.sh` (busybox, which
+  also writes the restart marker file into the cache volume, curl, nginx, openssl), and the
+  cosign and syft versions with their hashes in `scripts/release-tools.sh`;
+- `.nvmrc`, the exact Node version inside the `node:26-alpine@sha256:...` image of the
+  `Dockerfile` (`docker run --rm <that image> node --version`); bump both together;
+- `fonttools` and `brotli` in `scripts/subset-fonts.sh`.
 
 `scripts/compose-smoke.sh` and `scripts/nginx-check.sh` use the fixed subnet `172.30.53.0/24`:
 run them one at a time, and not while a stack on that subnet is up. They need Compose 2.24+.
@@ -133,9 +137,23 @@ them once.
 The `release` workflow (`.github/workflows/release.yml`) runs only for a pushed tag `v*`. It
 re-runs lint, tests, the image checks and Trivy (`verify`), then waits for your approval in
 the `release` environment before the `publish` job builds `linux/amd64,linux/arm64`, pushes
-to `ghcr.io/saddemu/safeftp`, signs the digest with cosign (keyless) and attaches an SPDX
-SBOM and SLSA build provenance. Tags without a `-` suffix also move `:latest`. The workflow
-validates the tag against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$` and refuses anything else.
+to `ghcr.io/saddemu/safeftp` **by digest only (no tag)**, signs the digest with cosign
+(keyless), attaches an SPDX SBOM and SLSA build provenance (`actions/attest`), and only then
+creates the tags with `docker buildx imagetools create`, checking that each tag resolves to
+the signed digest. A tag therefore never points at an unsigned image.
+`scripts/check-release-order.sh` (run by the `container` CI job) fails if a tagging step is
+ever placed before the last sign or attest step. `:latest` moves only for a final release
+(no `-` suffix) that is the highest final semver tag in the repository, decided in `verify`
+and re-checked with `git ls-remote` when `publish` tags, so re-running an older tag never
+moves it backwards. A failed sign, attest or tag step (for example a network failure in the
+`git ls-remote` re-check) leaves an untagged index version in GHCR: re-run the job (same digest)
+or delete the untagged version. Both architectures are scanned with Trivy in `verify`.
+The workflow validates the tag against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$` and refuses anything else.
+
+The `harden-runner` steps stay in `egress-policy: audit`, deliberately: blocking needs a
+maintained endpoint allowlist, and a missed endpoint would break a release only after the
+owner approved it. The cost is a weaker exfiltration control in `publish`; review the audit
+log of a release run when in doubt.
 
 One-time setup (the repository cannot store these):
 
