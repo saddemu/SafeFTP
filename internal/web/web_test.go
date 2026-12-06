@@ -277,7 +277,7 @@ func TestIndexHostileNames(t *testing.T) {
 		d := baseData(i18n.En)
 		d.Rows = []Row{{Name: name, Href: "./x", Size: 1, CopyURL: "https://files.example.com/x"}}
 		out := render(t, d)
-		esc := template.HTMLEscapeString(name)
+		esc := htmlText(ShowBidi(name))
 		if strings.Contains(out, "<script>x") {
 			t.Errorf("%q: raw script", name)
 		}
@@ -518,11 +518,12 @@ func checkSearchHostile(t *testing.T) {
 		d.Groups[0].Hits[0].Prefix = s
 		d.Groups[0].Hits[0].Name = s
 		out := renderSearch(t, d)
-		esc := template.HTMLEscapeString(s)
+		esc := htmlText(ShowBidi(s))
 		if strings.Contains(out, "<script>x") || strings.Contains(out, "<mark><mark>") {
 			t.Errorf("%q: unescaped text", s)
 		}
-		if !strings.Contains(out, `value="`+esc+`"`) {
+		// The query is the visitor's own text: echoed as typed.
+		if !strings.Contains(out, `value="`+template.HTMLEscapeString(s)+`"`) {
 			t.Errorf("%q: input value not escaped:\n%s", s, out)
 		}
 		if !strings.Contains(out, "<mark>"+esc+"</mark>"+esc+"</bdi></a>") {

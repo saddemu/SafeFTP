@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"io"
 	"os"
 	"runtime"
 
@@ -75,14 +76,24 @@ func readKeyFile(path string) ([]byte, os.FileMode, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	b := make([]byte, maxKeyFileBytes+1)
-	n, err := f.Read(b)
-	if err != nil && n == 0 {
+	b, err := readKey(f, maxKeyFileBytes)
+	if err != nil {
 		return nil, 0, err
 	}
-	if n > maxKeyFileBytes {
+	return b, fi.Mode().Perm(), nil
+}
+
+// readKey reads all of r, at most limit bytes; a longer input is an error and
+// the partial buffer is cleared.
+func readKey(r io.Reader, limit int) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil {
 		clear(b)
-		return nil, 0, errors.New("too large")
+		return nil, err
 	}
-	return b[:n], fi.Mode().Perm(), nil
+	if len(b) > limit {
+		clear(b)
+		return nil, errors.New("too large")
+	}
+	return b, nil
 }

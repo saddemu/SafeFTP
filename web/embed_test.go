@@ -106,3 +106,55 @@ func TestFontsInManifest(t *testing.T) {
 		}
 	}
 }
+
+// TestDistFullyAccounted checks both directions: every file under dist is the manifest, a manifest entry,
+// or the .br/.gz sibling of a css, js or svg entry (plus the .keep placeholder), and every manifest entry
+// exists. A stray or stale file would otherwise be embedded and served without anyone noticing.
+func TestDistFullyAccounted(t *testing.T) {
+	raw, err := fs.ReadFile(Dist, "dist/manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest (run `make web`): %v", err)
+	}
+	var manifest map[string]string
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("parse manifest: %v", err)
+	}
+	expected := map[string]bool{"manifest.json": true, ".keep": true}
+	for logical, file := range manifest {
+		expected[file] = true
+		switch path.Ext(file) {
+		case ".css", ".js", ".svg":
+			expected[file+".br"] = true
+			expected[file+".gz"] = true
+		}
+		if _, err := fs.Stat(Dist, path.Join("dist", file)); err != nil {
+			t.Errorf("manifest entry %s -> %s does not exist: %v", logical, file, err)
+		}
+	}
+	seen := map[string]bool{}
+	err = fs.WalkDir(Dist, "dist", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != "dist" {
+				t.Errorf("unexpected directory %s under dist", p)
+			}
+			return nil
+		}
+		name := path.Base(p)
+		seen[name] = true
+		if !expected[name] {
+			t.Errorf("dist/%s is not referenced by the manifest", name)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk dist: %v", err)
+	}
+	for name := range expected {
+		if name != ".keep" && !seen[name] {
+			t.Errorf("expected dist/%s (from the manifest) is missing", name)
+		}
+	}
+}

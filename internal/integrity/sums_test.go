@@ -1,6 +1,7 @@
 package integrity
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -39,7 +40,7 @@ func TestSumsBasic(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := hashAll(t, f, "a.txt", "b.txt", "Z.txt")
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func TestSumsSubdirectory(t *testing.T) {
 	f.write("top", []byte("t"))
 	f.write("sub/c", []byte("c"))
 	h := hashAll(t, f, "sub/c")
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", []string{"sub"})
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", []string{"sub"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestSumsIncomplete(t *testing.T) {
 	f.write("done", []byte("d"))
 	f.write("todo", []byte("t"))
 	h := hashAll(t, f, "done")
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestSumsIncomplete(t *testing.T) {
 func TestSumsEmptyDir(t *testing.T) {
 	f := newHFix(t)
 	h := f.hasher(HasherOptions{})
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil || len(r.Body) != 0 || !r.Complete || r.Missing != 0 {
 		t.Fatalf("got %+v err=%v", r, err)
 	}
@@ -96,7 +97,7 @@ func TestSumsStaleEntry(t *testing.T) {
 	if err := os.WriteFile(p, []byte("newer content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +121,7 @@ func TestSumsSkipsUnreadable(t *testing.T) {
 	if !h.Unreadable("pub/src/secret") {
 		t.Fatal("precondition: hasher must mark the file unreadable")
 	}
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,12 +134,12 @@ func TestSumsUnknownDirIsNotFound(t *testing.T) {
 	f := newHFix(t)
 	h := f.hasher(HasherOptions{})
 	for _, rel := range [][]string{{"nope"}, {"a", "b"}} {
-		_, err := BuildSums(f.res, f.cache, h, "pub", "src", rel)
+		_, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", rel)
 		if !errors.Is(err, resolve.ErrNotFound) || strings.Contains(err.Error(), f.src) {
 			t.Fatalf("rel %v: err = %v", rel, err)
 		}
 	}
-	if _, err := BuildSums(f.res, f.cache, h, "pub", "zzz", nil); !errors.Is(err, resolve.ErrNotFound) {
+	if _, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "zzz", nil); !errors.Is(err, resolve.ErrNotFound) {
 		t.Fatalf("unknown source: err = %v", err)
 	}
 }
@@ -154,7 +155,7 @@ func TestSumsHostileNamesNeverListed(t *testing.T) {
 	}
 	f.write("plain", []byte("p"))
 	h := hashAll(t, f, "plain")
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,7 @@ func TestSumsFollowedSymlink(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("hasher did not go idle")
 	}
-	r, err := BuildSums(res, cache, h, "pub", "src", nil)
+	r, err := BuildSums(t.Context(), res, cache, h, "pub", "src", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,12 +283,24 @@ func TestSumsMissingJobs(t *testing.T) {
 	f.write("sub/b", []byte("b"))
 	f.write("sub/.hid", []byte("h"))
 	h := hashAll(t, f, "sub/a")
-	r, err := BuildSums(f.res, f.cache, h, "pub", "src", []string{"sub"})
+	r, err := BuildSums(t.Context(), f.res, f.cache, h, "pub", "src", []string{"sub"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Job{{Section: "pub", Source: "src", Rel: "sub/b"}}
 	if r.Complete || r.Missing != 1 || len(r.MissingJobs) != 1 || r.MissingJobs[0] != want[0] {
 		t.Fatalf("complete=%v missing=%d jobs=%v, want %v", r.Complete, r.Missing, r.MissingJobs, want)
+	}
+}
+
+// TestBuildSumsCanceledContext: the per-entry check stops a canceled build.
+func TestBuildSumsCanceledContext(t *testing.T) {
+	f := newHFix(t)
+	f.write("a.txt", []byte("a"))
+	h := hashAll(t, f, "a.txt")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := BuildSums(ctx, f.res, f.cache, h, "pub", "src", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }

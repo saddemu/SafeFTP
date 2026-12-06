@@ -2,7 +2,7 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -127,12 +127,19 @@ func (s *server) searchRoute(w http.ResponseWriter, r *http.Request, api bool) {
 		return
 	}
 	lang := s.lang(r)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Limits.HandlerTimeout)
+	defer cancel()
+	release, ok := s.acquireWork(ctx, w, r, lang)
+	if !ok {
+		return
+	}
+	defer release()
 	out := s.runSearch(r.URL.RawQuery, lang)
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	s.vary(h)
 	if api {
-		s.searchJSON(w, r, out)
+		s.searchJSON(w, r, lang, out)
 		return
 	}
 	var buf bytes.Buffer
@@ -213,7 +220,7 @@ type jsonResult struct {
 	Message   string      `json:"message"`
 }
 
-func (s *server) searchJSON(w http.ResponseWriter, r *http.Request, out searchOutcome) {
+func (s *server) searchJSON(w http.ResponseWriter, r *http.Request, lang i18n.Lang, out searchOutcome) {
 	res := jsonResult{
 		Q:         out.q,
 		Total:     out.result.Total,
@@ -240,10 +247,10 @@ func (s *server) searchJSON(w http.ResponseWriter, r *http.Request, out searchOu
 		}
 		res.Groups = append(res.Groups, jg)
 	}
-	body, err := json.Marshal(res)
+	body, err := s.marshalJSON(res)
 	if err != nil { // unreachable: plain strings and numbers
 		s.log.LogAttrs(r.Context(), slog.LevelError, "json failed", slog.String("err", err.Error()))
-		s.writeError(w, r, http.StatusInternalServerError)
+		s.writeErrorLang(w, r, lang, http.StatusInternalServerError)
 		return
 	}
 	s.writeBody(w, r, http.StatusOK, jsonType, body)

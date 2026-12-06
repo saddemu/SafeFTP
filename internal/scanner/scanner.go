@@ -15,10 +15,12 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/saddemu/safeftp/internal/errkind"
 	"github.com/saddemu/safeftp/internal/fsid"
 	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/resolve"
@@ -113,7 +115,7 @@ func (s *Scanner) Run(ctx context.Context) {
 
 func (s *Scanner) scan(ctx context.Context) {
 	if _, err := s.ScanOnce(ctx); err != nil && ctx.Err() == nil {
-		s.log.Error("scan failed", "err", err)
+		s.log.Error("scan failed", "err", errkind.Kind(err))
 	}
 }
 
@@ -218,7 +220,7 @@ func (s *Scanner) integrate(w walked) []search.Doc {
 	}
 	if s.opt.Cache.Dirty() {
 		if err := s.opt.Cache.Save(); err != nil {
-			s.log.Warn("hash cache save failed", "err", err)
+			s.log.Warn("hash cache save failed", "err", errkind.Kind(err))
 		}
 	}
 	docs := make([]search.Doc, 0, len(w.docs))
@@ -297,10 +299,10 @@ func (s *Scanner) walk(ctx context.Context) (walked, error) {
 	return walkTree(ctx, s.res, s.log, s.maxFiles, s.afterEntry)
 }
 
-// StatEntry stats a walked entry: a symlink (eligible only when following)
-// through the root, anything else with d.Info. Exported only as a test seam
-// (the verify command tests inject a stat error); production code never sets it.
-var StatEntry = func(root *os.Root, d fs.DirEntry, p string) (fs.FileInfo, error) {
+// statEntry stats a walked entry: a symlink (eligible only when following)
+// through the root, anything else with d.Info. A test seam (the tests in this
+// package inject stat errors); production code never sets it.
+var statEntry = func(root *os.Root, d fs.DirEntry, p string) (fs.FileInfo, error) {
 	if d.Type().Type() == fs.ModeSymlink {
 		// The target must be a regular file inside the root. Never descended.
 		return root.Stat(p)
@@ -308,12 +310,33 @@ var StatEntry = func(root *os.Root, d fs.DirEntry, p string) (fs.FileInfo, error
 	return d.Info()
 }
 
+// errPathEscapes is os.Root's "path escapes from parent" sentinel. The os
+// package does not export it, so it is taken once from a refused lookup and
+// then compared by identity; nil when the probe fails (nothing then matches).
+var errPathEscapes = sync.OnceValue(probeEscape)
+
+// probeEscape provokes the sentinel with a lexical ".." lookup on "/", which
+// needs no particular directory (and so no $TMPDIR) to exist.
+func probeEscape() error {
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	_, err = root.Stat("..")
+	return errors.Unwrap(err)
+}
+
 // permanentStatErr reports errors that are deterministic for the entry
-// itself: it does not exist (dangling link, or vanished since ReadDir), or
-// it is a symlink os.Root refuses (escapes the root, or loops).
+// itself: it does not exist (dangling link, or vanished since ReadDir), it
+// is below a non-directory, or it is a symlink os.Root refuses (escapes the
+// root, or loops). Classification is by error identity, never by message.
 func permanentStatErr(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) ||
-		strings.Contains(err.Error(), "path escapes from parent")
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+		return true
+	}
+	esc := errPathEscapes()
+	return esc != nil && errors.Is(err, esc)
 }
 
 // walkTree is the one walk shared by the scanner and Files.
@@ -340,7 +363,7 @@ func walkTree(ctx context.Context, res *resolve.Resolver, log *slog.Logger, maxF
 			}
 			walk := func(p string, d fs.DirEntry, err error) error {
 				if err != nil {
-					log.Debug("scan: skipping subtree", "section", section, "source", source, "err", err)
+					log.Debug("scan: skipping subtree", "section", section, "source", source, "err", errkind.Kind(err))
 					partial = true
 					if d != nil && d.IsDir() {
 						return fs.SkipDir
@@ -370,19 +393,19 @@ func walkTree(ctx context.Context, res *resolve.Resolver, log *slog.Logger, maxF
 				if d.IsDir() {
 					return nil
 				}
-				fi, err := StatEntry(root, d, p)
+				fi, err := statEntry(root, d, p)
 				if err != nil {
 					if permanentStatErr(err) {
 						// Dangling or vanished (so pruning is right), or a
 						// link that escapes the root or loops (ineligible
 						// by design): not an incomplete walk.
-						log.Debug("scan: skipping entry", "section", section, "source", source, "err", err)
+						log.Debug("scan: skipping entry", "section", section, "source", source, "err", errkind.Kind(err))
 						return nil
 					}
 					// Anything else (EIO, EACCES, ESTALE, ...) may be
 					// transient: the walk is not complete, so nothing is
 					// pruned on its account.
-					log.Debug("scan: cannot stat entry", "section", section, "source", source, "err", err)
+					log.Debug("scan: cannot stat entry", "section", section, "source", source, "err", errkind.Kind(err))
 					partial = true
 					return nil
 				}

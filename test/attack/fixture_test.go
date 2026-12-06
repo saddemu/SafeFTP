@@ -739,8 +739,8 @@ func runSlotCase(t *testing.T, in *instance, c spoofCase) {
 	r := in.send(t, rw.req, defaultTimeout)
 	in.check(t, rw, r, c.want[1:2])
 	if r.status == http.StatusTooManyRequests {
-		if got := r.header.Get("Retry-After"); got != "1" {
-			t.Errorf("Retry-After = %q, want 1", got)
+		if got := r.header.Get("Retry-After"); got != "5" {
+			t.Errorf("Retry-After = %q, want 5 (download 429)", got)
 		}
 	}
 }

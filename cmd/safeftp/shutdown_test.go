@@ -3,12 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -69,21 +70,20 @@ func TestSignalContextStopEndsWatcher(t *testing.T) {
 func TestServeScannerHangBounded(t *testing.T) {
 	cfg, data, _ := verifyEnv(t)
 	write(t, filepath.Join(data, "a.txt"), "alpha")
-	oldGrace, oldStat := shutdownGrace, scanner.StatEntry
+	before := runtime.NumGoroutine()
+	oldGrace, oldRun := shutdownGrace, runScanner
 	shutdownGrace = 200 * time.Millisecond
-	entered := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	scanner.StatEntry = func(root *os.Root, d fs.DirEntry, p string) (fs.FileInfo, error) {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-release
-		return oldStat(root, d, p)
+	var releaseOnce sync.Once
+	releaseScanner := func() { releaseOnce.Do(func() { close(release) }) }
+	runScanner = func(_ context.Context, _ *scanner.Scanner) {
+		entered <- struct{}{}
+		<-release // a scanner stuck in a syscall ignores ctx
 	}
 	t.Cleanup(func() {
-		close(release)
-		shutdownGrace, scanner.StatEntry = oldGrace, oldStat
+		releaseScanner()
+		shutdownGrace, runScanner = oldGrace, oldRun
 	})
 	addrCh := make(chan net.Addr, 1)
 	listenOverride = "127.0.0.1:0"
@@ -95,14 +95,12 @@ func TestServeScannerHangBounded(t *testing.T) {
 	var out, errb bytes.Buffer
 	done := make(chan int, 1)
 	go func() { done <- runServe(ctx, []string{"-config", cfg}, &out, &errb) }()
-	for _, ch := range []<-chan struct{}{entered} {
-		select {
-		case <-ch:
-		case code := <-done:
-			t.Fatalf("serve exited early: %d %q", code, errb.String())
-		case <-time.After(10 * time.Second):
-			t.Fatal("scanner never started")
-		}
+	select {
+	case <-entered:
+	case code := <-done:
+		t.Fatalf("serve exited early: %d %q", code, errb.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("scanner never started")
 	}
 	<-addrCh
 	cancel()
@@ -116,6 +114,15 @@ func TestServeScannerHangBounded(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), `"msg":"scanner did not stop; exiting without closing roots"`) {
 		t.Fatalf("log lacks the hang message: %q", errb.String())
+	}
+	// Releasing the hung scanner must not leave goroutines behind.
+	releaseScanner()
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > before+2 {
+		t.Fatalf("goroutines: %d before, %d after release (tolerance 2)", before, got)
 	}
 }
 

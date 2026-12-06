@@ -1,7 +1,9 @@
 // Optional live search on #q. Without JavaScript the form submits to the
 // server-rendered /-/search page, which stays the canonical result; Enter does
 // the same with JavaScript on (the submit is never intercepted).
+import { showBidi } from "./bidi";
 import { pageStatus } from "./copy-link";
+import { sentQuery, stillWhatWasSent } from "./query";
 
 const DEBOUNCE_MS = 150;
 const MIN_RUNES = 2;
@@ -193,20 +195,21 @@ export function initLiveSearch(doc: Document): void {
 				const a = doc.createElement(item.href ? "a" : "span");
 				a.className = "name";
 				if (item.href) a.setAttribute("href", item.href);
-				a.setAttribute("title", item.path);
+				// Displayed text shows bidi controls (showBidi); the href keeps them.
+				a.setAttribute("title", showBidi(item.path));
 				const bdi = doc.createElement("bdi");
 				const dir = doc.createElement("span");
 				dir.className = "dir";
 				const slash = item.path.length - item.name.length;
-				dir.textContent = item.path.slice(0, Math.max(slash, 0));
+				dir.textContent = showBidi(item.path.slice(0, Math.max(slash, 0)));
 				bdi.append(dir);
 				for (const seg of item.segments) {
 					if (seg.hit) {
 						const mark = doc.createElement("mark");
-						mark.textContent = seg.text;
+						mark.textContent = showBidi(seg.text);
 						bdi.append(mark);
 					} else {
-						bdi.append(doc.createTextNode(seg.text));
+						bdi.append(doc.createTextNode(showBidi(seg.text)));
 					}
 				}
 				a.append(bdi);
@@ -219,10 +222,13 @@ export function initLiveSearch(doc: Document): void {
 		status.textContent = text;
 	}
 
-	// True while mine is the latest request and query is still what the box holds.
-	function current(mine: AbortController, query: string): boolean {
+	// True while mine is the latest request and the value it sent is still what
+	// the box holds.
+	function current(mine: AbortController, sent: string): boolean {
 		return (
-			!mine.signal.aborted && controller === mine && query === box.value.trim()
+			!mine.signal.aborted &&
+			controller === mine &&
+			stillWhatWasSent(sent, box.value)
 		);
 	}
 
@@ -238,7 +244,8 @@ export function initLiveSearch(doc: Document): void {
 			if (!res.ok) throw new Error("search failed");
 			const data = toResponse(await res.json());
 			if (!data) throw new Error("bad response");
-			if (!current(mine, data.q)) return;
+			// The echoed data.q is the server's trimmed form; compare what was sent.
+			if (!current(mine, value)) return;
 			render(data);
 		} catch (err) {
 			if (err instanceof DOMException && err.name === "AbortError") return;
@@ -262,7 +269,7 @@ export function initLiveSearch(doc: Document): void {
 			return;
 		}
 		timer = window.setTimeout(() => {
-			void run(value.trim());
+			void run(sentQuery(value));
 		}, DEBOUNCE_MS);
 	});
 

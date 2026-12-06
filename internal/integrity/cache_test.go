@@ -462,3 +462,43 @@ func TestCacheQuarantineLstatError(t *testing.T) {
 		t.Errorf("unexpected aside files %v", m)
 	}
 }
+
+// A hashes.json with some invalid entries is quarantined, but its valid
+// remainder is kept, marked dirty and written back by the next Save.
+func TestCachePartialRecoveryResaves(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hashes.json")
+	good := `"ok/s/f":{"dev":1,"ino":2,"size":3,"mtime_ns":4,"sha256":"` + shaA + `"}`
+	bad := `"../x":{"dev":1,"ino":2,"size":3,"mtime_ns":4,"sha256":"` + shaA + `"}`
+	if err := os.WriteFile(path, []byte("{"+bad+","+good+"}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := testLogger()
+	c, err := OpenCache(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Dirty() {
+		t.Fatal("cache recovered from a quarantined file is not marked dirty")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hashes.json present before the re-save: %v", err)
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Dirty() {
+		t.Error("cache still dirty after Save")
+	}
+	log2, buf2 := testLogger()
+	again, err := OpenCache(dir, log2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys := again.Keys(); len(keys) != 1 || keys[0] != "ok/s/f" {
+		t.Fatalf("re-saved keys = %v, want [ok/s/f]", keys)
+	}
+	if strings.Contains(buf2.String(), "WARN") {
+		t.Errorf("re-saved file still reports corruption: %s", buf2.String())
+	}
+}

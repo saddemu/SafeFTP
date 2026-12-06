@@ -5,17 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/saddemu/safeftp/internal/fsid"
 	"github.com/saddemu/safeftp/internal/integrity"
-	"github.com/saddemu/safeftp/internal/scanner"
+	"github.com/saddemu/safeftp/internal/resolve"
+	"github.com/saddemu/safeftp/internal/search"
 )
 
 func sha(b []byte) string {
@@ -431,21 +430,26 @@ func TestVerifyUpdateWarnsOnMismatch(t *testing.T) {
 	}
 }
 
-// A genuine stat error (injected: EIO) on one entry makes the walk
-// incomplete: its baseline is reported GONE as unreliable and -update keeps it.
-func TestVerifyStatErrorIsIncompleteWalk(t *testing.T) {
+// An incomplete walk (here: b.txt missing from it) reports its baseline GONE
+// as unreliable and -update keeps it. The scanner's own handling of stat
+// errors is covered in internal/scanner.
+func TestVerifyIncompleteWalk(t *testing.T) {
 	cfg, data, cache := verifyEnv(t)
 	write(t, filepath.Join(data, "a.txt"), "alpha")
 	write(t, filepath.Join(data, "b.txt"), "beta")
 	seed(t, data, cache, "a.txt")
 	seed(t, data, cache, "b.txt")
-	old := scanner.StatEntry
-	t.Cleanup(func() { scanner.StatEntry = old })
-	scanner.StatEntry = func(root *os.Root, d fs.DirEntry, p string) (fs.FileInfo, error) {
-		if p == "b.txt" {
-			return nil, &fs.PathError{Op: "lstat", Path: p, Err: syscall.EIO}
+	old := scanFiles
+	t.Cleanup(func() { scanFiles = old })
+	scanFiles = func(ctx context.Context, res *resolve.Resolver) ([]search.Doc, bool, error) {
+		docs, _, err := old(ctx, res)
+		kept := docs[:0]
+		for _, d := range docs {
+			if d.Rel != "b.txt" {
+				kept = append(kept, d)
+			}
 		}
-		return old(root, d, p)
+		return kept, false, err
 	}
 	code, out, errb := verify(t, "-config", cfg, "-update")
 	want := "GONE docs/main/b.txt (in cache, file absent; walk incomplete, not pruned)\n" +

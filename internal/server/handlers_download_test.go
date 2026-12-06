@@ -19,13 +19,13 @@ import (
 	"github.com/saddemu/safeftp/internal/config"
 )
 
-func etagOf(t *testing.T, p string) string {
+func (f *fixture) etagOf(t *testing.T, p string) string {
 	t.Helper()
 	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return StrongETag(fi)
+	return StrongETag(f.s.etagKey, fi)
 }
 
 func TestDownload(t *testing.T) {
@@ -55,7 +55,7 @@ func TestDownload(t *testing.T) {
 			"Content-Disposition": c.disposition,
 			"Accept-Ranges":       "bytes",
 			"Last-Modified":       fixedMtime.Format(http.TimeFormat),
-			"Etag":                etagOf(t, filepath.Join(f.root, filepath.FromSlash(c.file))),
+			"Etag":                f.etagOf(t, filepath.Join(f.root, filepath.FromSlash(c.file))),
 			"Cache-Control":       "no-cache",
 			"Content-Length":      strconv.Itoa(len(c.data)),
 		}
@@ -73,7 +73,7 @@ func TestDownload(t *testing.T) {
 		checkSecurityHeaders(t, c.path, r.hdr, false)
 	}
 	// A strong If-None-Match on a download is a 304 from ServeContent.
-	et := etagOf(t, filepath.Join(f.root, "linux", "hello.txt"))
+	et := f.etagOf(t, filepath.Join(f.root, "linux", "hello.txt"))
 	if rec := f.do("GET", "/iso/linux/hello.txt", "If-None-Match", et); rec.Code != 304 || rec.Body.Len() != 0 {
 		t.Errorf("If-None-Match download: %d %q", rec.Code, rec.Body.String())
 	}
@@ -104,7 +104,7 @@ func TestDownloadHEAD(t *testing.T) {
 
 func TestDownloadResume(t *testing.T) {
 	f := newFixture(t)
-	et := etagOf(t, filepath.Join(f.root, "linux", "big.bin"))
+	et := f.etagOf(t, filepath.Join(f.root, "linux", "big.bin"))
 	lm := fixedMtime.Format(http.TimeFormat)
 	partial := []struct {
 		name  string
@@ -272,8 +272,8 @@ func TestDownloadSlots(t *testing.T) {
 
 	rec := f.do("GET", "/iso/linux/hello.txt")
 	checkErrorResponse(t, "second download", rec, 429)
-	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "1" {
-		t.Errorf("Retry-After = %q", got)
+	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "5" {
+		t.Errorf("Retry-After = %q, want [5]", got)
 	}
 	// The 4in6 form of the same address shares the slot.
 	if got := f.doFrom("::ffff:"+testIP, "GET", "/iso/linux/hello.txt").Code; got != 429 {
@@ -302,7 +302,7 @@ func TestDownloadSlots(t *testing.T) {
 		{"ok", nil, 200},
 		{"416", []string{"Range", "bytes=0-1,0-1"}, 416},
 		{"416 no overlap", []string{"Range", "bytes=999999-"}, 416},
-		{"304", []string{"If-None-Match", etagOf(t, filepath.Join(f.root, "linux", "big.bin"))}, 304},
+		{"304", []string{"If-None-Match", f.etagOf(t, filepath.Join(f.root, "linux", "big.bin"))}, 304},
 		{"206", []string{"Range", "bytes=0-0"}, 206},
 	}
 	for _, p := range paths {
@@ -372,13 +372,34 @@ func holdSlot(t *testing.T, f *fixture, ip string) (finish func()) {
 	}
 }
 
+// TestDownloadSlotsIPv6Aggregate48: /64s of one /48 share 2 x
+// downloads_per_ip slots; the next one gets 429 with Retry-After 5 (M-01).
+func TestDownloadSlotsIPv6Aggregate48(t *testing.T) {
+	f := newFixture(t, func(c *config.Config) { c.Limits.DownloadsPerIP = 1 })
+	finishA := holdSlot(t, f, "2001:db8:a:1::1")
+	finishB := holdSlot(t, f, "2001:db8:a:2::1")
+	rec := f.doFrom("2001:db8:a:3::1", "GET", "/iso/linux/hello.txt")
+	checkErrorResponse(t, "third /64 of the /48", rec, 429)
+	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "5" {
+		t.Errorf("Retry-After = %q, want [5]", got)
+	}
+	if got := f.doFrom("2001:db8:b:1::1", "GET", "/iso/linux/hello.txt").Code; got != 200 {
+		t.Errorf("other /48: %d, want 200", got)
+	}
+	finishA()
+	if got := f.doFrom("2001:db8:a:3::1", "GET", "/iso/linux/hello.txt").Code; got != 200 {
+		t.Errorf("after release: %d, want 200", got)
+	}
+	finishB()
+}
+
 func TestDownloadSlotsIPv6Prefix(t *testing.T) {
 	f := newFixture(t, func(c *config.Config) { c.Limits.DownloadsPerIP = 1 })
 	finish := holdSlot(t, f, "2001:db8:a:b::1")
 	rec := f.doFrom("2001:db8:a:b::2", "GET", "/iso/linux/hello.txt")
 	checkErrorResponse(t, "same /64", rec, 429)
-	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "1" {
-		t.Errorf("Retry-After = %q", got)
+	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "5" {
+		t.Errorf("Retry-After = %q, want [5]", got)
 	}
 	if got := f.doFrom("2001:db8:a:b:ffff:ffff:ffff:ffff", "GET", "/iso/linux/hello.txt").Code; got != 429 {
 		t.Errorf("same /64, last address: %d, want 429", got)
@@ -418,6 +439,24 @@ func Test416HasContentRange(t *testing.T) {
 		checkErrorResponse(t, rng, rec, 416)
 		if got := rec.Header().Get("Content-Range"); got != "bytes */100000" {
 			t.Errorf("%s: Content-Range %q", rng, got)
+		}
+	}
+}
+
+// HEAD on an unsatisfiable range answers 416 with the same Content-Range
+// as GET and, being HEAD, no body at all.
+func TestHeadUnsatisfiableRange(t *testing.T) {
+	f := newFixture(t)
+	for _, rng := range []string{"bytes=999999-", "bytes=100000-", "bytes=-0"} {
+		rec := f.do("HEAD", "/iso/linux/big.bin", "Range", rng)
+		if rec.Code != 416 {
+			t.Errorf("%s: status %d, want 416", rng, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Range"); got != "bytes */100000" {
+			t.Errorf("%s: Content-Range %q", rng, got)
+		}
+		if rec.Body.Len() != 0 {
+			t.Errorf("%s: HEAD 416 has a %d-byte body", rng, rec.Body.Len())
 		}
 	}
 }

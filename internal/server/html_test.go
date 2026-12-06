@@ -162,6 +162,9 @@ func TestListingDeadline(t *testing.T) {
 	rec := f.do("GET", "/iso/linux/two-hundred/")
 	checkErrorResponse(t, "deadline", rec, 503)
 	checkSecurityHeaders(t, "deadline", rec.Header(), false)
+	if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != workRetryAfter {
+		t.Errorf("Retry-After = %q, want [%s]", got, workRetryAfter)
+	}
 	var logged bool
 	for _, r := range logRecords(t, f.logs.String()) {
 		if r["msg"] == "listing deadline exceeded" {

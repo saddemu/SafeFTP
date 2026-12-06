@@ -5,6 +5,7 @@ package integrity
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -197,5 +198,36 @@ func TestHasherUnreadableDropsEntry(t *testing.T) {
 	}
 	if got, ok := f.cache.Get("pub/src/a"); !ok || got.SHA256 != sum([]byte("data")) {
 		t.Fatalf("entry after chmod back = %+v ok=%v", got, ok)
+	}
+}
+
+// TestHasherLogNoHostPath: an open failure is logged with the relative key
+// and the error kind, never the source's host path.
+func TestHasherLogNoHostPath(t *testing.T) {
+	f := newHFix(t)
+	p := f.write("loop", []byte("x"))
+	h := f.hasher(HasherOptions{})
+	h.o.beforeOpen = func(string) {
+		if err := os.Remove(p); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink("loop", p); err != nil { // self-loop: ELOOP on open
+			t.Error(err)
+		}
+	}
+	h.Enqueue(job("loop"))
+	idleWithin(t, h)
+	if err := h.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	out := f.buf.String()
+	if !strings.Contains(out, "pub/src/loop") || !strings.Contains(out, "hash: open failed") {
+		t.Fatalf("expected open-failed record with the key:\n%s", out)
+	}
+	if !strings.Contains(out, syscall.ELOOP.Error()) {
+		t.Fatalf("error kind missing:\n%s", out)
+	}
+	if strings.Contains(out, f.src) {
+		t.Fatalf("host path leaked into the log:\n%s", out)
 	}
 }

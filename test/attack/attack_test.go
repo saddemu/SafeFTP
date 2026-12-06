@@ -573,8 +573,10 @@ var hostileRows = []row{
 		check: bodyHas([]string{"<bdi>q&#34;uote.iso</bdi>", baseURL + "/iso/linux/q%22uote.iso"}),
 	},
 	{
-		name: "listing bidi in bdi", req: get("/iso/linux/"), want: want(200), needs: nameBidi,
-		check: bodyHas([]string{"<bdi>" + nameBidi + "</bdi>"}),
+		// L-02: the override is shown as ⟨U+202E⟩ (html/template writes "+"
+		// as &#43;), never applied; the href keeps the real name.
+		name: "listing bidi shown visibly", req: get("/iso/linux/"), want: want(200), needs: nameBidi,
+		check: bodyHas([]string{"<bdi>bidi⟨U&#43;202E⟩exe.pdf</bdi>", `title="bidi⟨U&#43;202E⟩exe.pdf"`, `href="./bidi%E2%80%AEexe.pdf"`}, nameBidi),
 	},
 	{name: "listing omits crlf name", req: get("/iso/linux/"), want: want(200), needs: nameCRLF, check: bodyHas([]string{`href="./a.iso"`}, "name.iso", "bad%0D", "bad&#13;")},
 	{name: "listing omits tab name", req: get("/iso/linux/"), want: want(200), needs: nameTab, check: bodyHas([]string{`href="./a.iso"`}, "tab%09", "tab&#9;", "\tname")},

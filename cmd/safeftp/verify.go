@@ -20,6 +20,10 @@ import (
 	"github.com/saddemu/safeftp/internal/scanner"
 )
 
+// scanFiles is the walk verify runs; tests replace it to simulate an
+// incomplete walk (the scanner's own stat handling is tested in its package).
+var scanFiles = scanner.Files
+
 // ctxReader aborts a long read when ctx is cancelled.
 type ctxReader struct {
 	ctx context.Context
@@ -124,7 +128,7 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return fail(err)
 	}
 
-	docs, complete, err := scanner.Files(ctx, res)
+	docs, complete, err := scanFiles(ctx, res)
 	if err != nil {
 		return fail(err)
 	}

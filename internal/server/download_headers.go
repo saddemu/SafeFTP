@@ -197,11 +197,11 @@ func parseDigits(s string) (int64, bool) {
 }
 
 // StrongETag returns a strong validator that stays stable for a file's
-// lifetime: base64url(sha256(dev|ino|size|mtime_ns))[:22] in quotes. The
-// stat identity comes from fsid (size and mtime only where the platform has
-// no device/inode).
-func StrongETag(fi fs.FileInfo) string {
+// lifetime: base64url(HMAC-SHA-256(key, ino|size|mtime_ns))[:22] in quotes.
+// The stat identity comes from fsid (size and mtime only where the platform
+// has no inode); the device is not an input.
+func StrongETag(key []byte, fi fs.FileInfo) string {
 	id := fsid.Of(fi)
 	// Wraparound of negative values is harmless: only a fixed encoding is needed.
-	return etagFor(id.Dev, id.Ino, uint64(id.Size), uint64(id.MtimeNS)) //nolint:gosec // fixed encoding only
+	return etagFor(key, id.Ino, uint64(id.Size), uint64(id.MtimeNS)) //nolint:gosec // fixed encoding only
 }

@@ -4,8 +4,15 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"testing"
+)
+
+// Bounds for serving a precompressed page, per request.
+const (
+	maxErrorPageAllocs = 20
+	maxErrorPageBytes  = 1024
 )
 
 // discardWriter is a ResponseWriter that keeps nothing, so the allocation
@@ -24,9 +31,6 @@ func TestErrorPagesPrecompressed(t *testing.T) {
 	f := newFixture(t)
 	for _, lang := range []string{"en", "it"} {
 		for _, status := range errorStatuses {
-			if status == http.StatusTooManyRequests {
-				continue // not reachable with the default test limits
-			}
 			plain := httptest.NewRecorder()
 			r := httptest.NewRequest("GET", "/x", nil)
 			r.Header.Set("Accept-Language", lang)
@@ -60,17 +64,22 @@ func TestErrorPagesPrecompressed(t *testing.T) {
 	req := httptest.NewRequest("GET", "/x", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	w := &discardWriter{h: http.Header{}}
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			clear(w.h)
-			f.s.writeError(w, req, http.StatusNotFound)
-		}
-	})
-	t.Logf("gzip error page: %d allocs, %d B per request", res.AllocsPerOp(), res.AllocedBytesPerOp())
-	// Header bookkeeping only. A per-request gzip allocates the output
-	// buffer and its growth steps, several times this bound.
-	if got := res.AllocedBytesPerOp(); got > 1024 {
-		t.Errorf("writeError allocated %d B per request, want <= 1024", got)
+	// A fixed iteration count (no testing.Benchmark auto-scaling): the
+	// allocation count and bytes per request are then exact, not timed.
+	const runs = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		clear(w.h)
+		f.s.writeError(w, req, http.StatusNotFound)
+	}
+	runtime.ReadMemStats(&after)
+	allocs := (after.Mallocs - before.Mallocs) / runs
+	bytesPer := (after.TotalAlloc - before.TotalAlloc) / runs
+	t.Logf("gzip error page: %d allocs, %d B per request", allocs, bytesPer)
+	// Header bookkeeping only. A per-request gzip allocates the writer, its
+	// output buffer and growth steps, several times this bound.
+	if bytesPer > maxErrorPageBytes || allocs > maxErrorPageAllocs {
+		t.Errorf("writeError: %d allocs, %d B per request; want <= %d, <= %d", allocs, bytesPer, maxErrorPageAllocs, maxErrorPageBytes)
 	}
 }

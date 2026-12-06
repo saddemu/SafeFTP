@@ -26,6 +26,8 @@ for (let i = 0; i <= 500; i++) {
 
 writeFileSync(join(films, `${"a".repeat(251)}.txt`), "long\n");
 writeFileSync(join(films, "‮evil.txt"), "bidi\n");
+// L-02: an executable whose RLO would display it as "invoiceexe.pdf".
+writeFileSync(join(films, "invoice\u202efdp.exe"), "spoof\n");
 writeFileSync(join(films, 'a"b<script>.txt'), "quote\n");
 writeFileSync(join(films, "x->y.txt"), "arrow\n");
 
@@ -98,8 +100,18 @@ child.on("exit", (code, signal) => {
 	if (code !== 0 && !signal) process.stderr.write(log);
 	process.exit(code ?? (signal ? 1 : 0));
 });
-// Announce readiness once the health check answers: Lighthouse CI waits for
-// this line on stdout (Playwright polls the health URL itself).
+// Announce readiness once the health check answers and the first search index
+// is built (same condition as searchReady in fixtures.ts): Lighthouse CI waits
+// for this line on stdout (Playwright polls the health URL itself).
+const searchUrl = `http://127.0.0.1:${port}/-/api/search?q=aa`;
+async function searchIsReady() {
+	try {
+		const res = await fetch(searchUrl);
+		return res.ok && (await res.json()).ready === true;
+	} catch {
+		return false;
+	}
+}
 const health = `http://127.0.0.1:${port}/-/healthz`;
 // Playwright's webServer timeout hides the server's stderr, so when the
 // process is still running but not healthy after this long, print its log tail.
@@ -110,7 +122,7 @@ async function announceReady() {
 	for (let i = 0; i < 300 && !cleaned; i++) {
 		try {
 			const res = await fetch(health);
-			if (res.ok) {
+			if (res.ok && (await searchIsReady())) {
 				process.stdout.write(`ready ${health}\n`);
 				return;
 			}

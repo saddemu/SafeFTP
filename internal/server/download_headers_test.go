@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"io/fs"
 	"regexp"
 	"strconv"
@@ -69,50 +72,77 @@ func (p plainInfo) Sys() any           { return p.sys }
 
 var etagRE = regexp.MustCompile(`^"[A-Za-z0-9_-]{22}"$`)
 
+var (
+	testKeyA = []byte("0123456789abcdef0123456789abcdef")
+	testKeyB = []byte("fedcba9876543210fedcba9876543210")
+)
+
 func TestStrongETag(t *testing.T) {
 	mt := time.Unix(1700000000, 123456789)
 	base := plainInfo{size: 100, mtime: mt, sys: statWith(1, 2)}
-	tag := StrongETag(base)
+	tag := StrongETag(testKeyA, base)
 	if !etagRE.MatchString(tag) {
 		t.Fatalf("bad format %q", tag)
 	}
-	if StrongETag(base) != tag {
+	if StrongETag(testKeyA, base) != tag {
 		t.Fatal("not stable")
 	}
 	size := base
 	size.size = 101
 	mtime := base
 	mtime.mtime = mt.Add(time.Nanosecond)
-	if StrongETag(size) == tag || StrongETag(mtime) == tag {
+	if StrongETag(testKeyA, size) == tag || StrongETag(testKeyA, mtime) == tag {
 		t.Fatal("size/mtime change must change tag")
 	}
 	nosys := plainInfo{size: 100, mtime: mt}
-	nt := StrongETag(nosys)
+	nt := StrongETag(testKeyA, nosys)
 	if !etagRE.MatchString(nt) {
 		t.Fatalf("bad no-sys tag %q", nt)
 	}
-	if StrongETag(plainInfo{size: 100, mtime: mt}) != nt {
+	if StrongETag(testKeyA, plainInfo{size: 100, mtime: mt}) != nt {
 		t.Fatal("no-sys not stable")
 	}
-	if StrongETag(plainInfo{size: 101, mtime: mt}) == nt {
+	if StrongETag(testKeyA, plainInfo{size: 101, mtime: mt}) == nt {
 		t.Fatal("no-sys size change ignored")
 	}
 }
 
-func TestStrongETagInode(t *testing.T) {
-	mk := func(dev, ino uint64) string {
-		return StrongETag(plainInfo{size: 5, mtime: time.Unix(1, 1), sys: statWith(dev, ino)})
+// TestStrongETagKeyedNoDevice (L-01): the tag is keyed, so a client cannot
+// brute-force the inode from it, and the device is not an input, so a
+// remount does not change it.
+func TestStrongETagKeyedNoDevice(t *testing.T) {
+	const ino = 123456789
+	mk := func(key []byte, dev, ino uint64) string {
+		return StrongETag(key, plainInfo{size: 5, mtime: time.Unix(1, 1), sys: statWith(dev, ino)})
 	}
-	base := mk(1, 2)
-	if mk(1, 3) == base {
+	base := mk(testKeyA, 1, ino)
+	if mk(testKeyA, 1, ino+1) == base {
 		t.Fatal("inode change must change tag")
 	}
-	if mk(2, 2) == base {
-		t.Fatal("device change must change tag")
+	if mk(testKeyA, 2, ino) != base {
+		t.Fatal("device change must not change tag (remounts)")
 	}
-	if mk(1, 2) != base {
+	if mk(testKeyA, 1, ino) != base {
 		t.Fatal("not stable")
 	}
+	if mk(testKeyB, 1, ino) == base {
+		t.Fatal("another key must give another tag")
+	}
+	// The old unkeyed derivation, which a client could invert by brute force.
+	if base == unkeyedETag(1, ino, 5, uint64(time.Unix(1, 1).UnixNano())) {
+		t.Fatal("tag is the unkeyed hash of the stat tuple")
+	}
+}
+
+// unkeyedETag is the pre-L-01 derivation, kept only to prove it is gone.
+func unkeyedETag(dev, ino, size, mtimeNS uint64) string {
+	var buf [32]byte
+	binary.BigEndian.PutUint64(buf[0:], dev)
+	binary.BigEndian.PutUint64(buf[8:], ino)
+	binary.BigEndian.PutUint64(buf[16:], size)
+	binary.BigEndian.PutUint64(buf[24:], mtimeNS)
+	sum := sha256.Sum256(buf[:])
+	return `"` + base64.RawURLEncoding.EncodeToString(sum[:])[:22] + `"`
 }
 
 func TestRangesAcceptable(t *testing.T) {

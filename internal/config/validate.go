@@ -38,7 +38,7 @@ func (c *Config) Validate() error {
 	}
 	if _, port, err := net.SplitHostPort(c.Listen); err != nil {
 		add("invalid listen address")
-	} else if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+	} else if _, ok := parsePort(port); !ok {
 		add("invalid listen address: port must be 1-65535")
 	}
 	switch c.Language {
@@ -65,7 +65,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for _, cidr := range c.TrustedProxies {
-		if _, err := netip.ParsePrefix(cidr); err != nil {
+		if _, err := ParseTrustedProxy(cidr); err != nil {
 			add("invalid trusted_proxies entry %q", cidr)
 		}
 	}
@@ -161,6 +161,13 @@ func validateBaseURL(raw string, allowInsecure bool) error {
 	return nil
 }
 
+// parsePort reads a TCP port: decimal, 1-65535. It is the one port parser
+// for listen, base_url canonicalisation and origin validation.
+func parsePort(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	return n, err == nil && n >= 1 && n <= 65535
+}
+
 // validOriginHost rejects non-ASCII or percent-encoded hosts (operators must
 // use the punycode form) and ports outside 1-65535.
 func validOriginHost(u *url.URL) bool {
@@ -170,9 +177,39 @@ func validOriginHost(u *url.URL) bool {
 		}
 	}
 	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+		if _, ok := parsePort(p); !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// ParseTrustedProxy parses one trusted_proxies entry: a CIDR or a single IP.
+// Zoned addresses are rejected (a zone would be dropped and the address
+// trusted on every interface). 4in6 forms are unmapped (a /96 or longer
+// prefix becomes IPv4) and the result is masked.
+func ParseTrustedProxy(s string) (netip.Prefix, error) {
+	if !strings.Contains(s, "/") {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if a.Zone() != "" {
+			return netip.Prefix{}, errors.New("zoned address")
+		}
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), nil
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	a, bits := p.Addr(), p.Bits()
+	if a.Is4In6() {
+		if bits < 96 {
+			return netip.Prefix{}, errors.New("4in6 prefix too short")
+		}
+		a, bits = a.Unmap(), bits-96
+	}
+	return netip.PrefixFrom(a, bits).Masked(), nil
 }

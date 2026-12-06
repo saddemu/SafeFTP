@@ -22,9 +22,9 @@ const (
 	keepCorrupt  = 5
 )
 
-// HousekeepCacheDir removes hashes.json.tmp-* files older than an hour (left
-// by a crash mid-Save) and all but the 5 newest hashes.json.corrupt-*
-// quarantine files. Failures are logged and never fatal.
+// HousekeepCacheDir removes hashes.json.tmp-* and etag.key.tmp-* files older
+// than an hour (left by a crash mid-write) and all but the 5 newest
+// hashes.json.corrupt-* quarantine files. Failures are logged and never fatal.
 func HousekeepCacheDir(dir string, now time.Time, log *slog.Logger) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -42,7 +42,7 @@ func HousekeepCacheDir(dir string, now time.Time, log *slog.Logger) {
 	for _, de := range des {
 		name := de.Name()
 		switch {
-		case strings.HasPrefix(name, "hashes.json.tmp-"):
+		case strings.HasPrefix(name, "hashes.json.tmp-"), strings.HasPrefix(name, ETagKeyFile+".tmp-"):
 			if fi, err := de.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > staleTempAge {
 				remove(dir, name, log)
 			}

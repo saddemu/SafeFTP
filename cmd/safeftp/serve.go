@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/saddemu/safeftp/internal/config"
+	"github.com/saddemu/safeftp/internal/errkind"
 	"github.com/saddemu/safeftp/internal/integrity"
 	"github.com/saddemu/safeftp/internal/minisign"
 	"github.com/saddemu/safeftp/internal/resolve"
@@ -143,6 +144,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return fail(err)
 	}
+	etagKey, err := integrity.LoadETagKey(cfg.CacheDir, logger)
+	if err != nil {
+		return fail(err)
+	}
 	downloads := server.NewDownloadLimiter(cfg.Limits.DownloadsPerIP, cfg.Limits.DownloadsTotal)
 	var hasher *integrity.Hasher
 	hasher = integrity.NewHasher(res, cache, integrity.HasherOptions{
@@ -167,14 +172,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			logger.Warn("hasher stop", "err", err)
 		}
 		if err := cache.Save(); err != nil {
-			logger.Warn("hash cache save failed", "err", err)
+			logger.Warn("hash cache save failed", "err", errkind.Kind(err))
 		}
 	}()
 	sc := scanner.New(res, cfg.RescanInterval, logger, scanner.Options{Hasher: hasher, Cache: cache})
 	h, err := server.New(server.Options{
 		Config: cfg, Resolver: res, Logger: logger, Version: version, Assets: assets,
 		Search: sc.Current, Cache: cache, Hasher: hasher, Downloads: downloads,
-		SigningKey: signKey,
+		SigningKey: signKey, ETagKey: etagKey,
 	})
 	if err != nil {
 		return fail(err)
@@ -214,7 +219,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
-		sc.Run(scanCtx)
+		runScanner(scanCtx, sc)
 	}()
 	defer func() {
 		stopScan()
@@ -249,6 +254,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	logger.Info("stopped")
 	return 0
 }
+
+// runScanner runs the scan loop until ctx ends; tests replace it to simulate
+// a scanner stuck in a syscall.
+var runScanner = func(ctx context.Context, sc *scanner.Scanner) { sc.Run(ctx) }
 
 // busyFunc is the hasher's busy signal: true while any download is in flight.
 func busyFunc(dl *server.DownloadLimiter) func() bool {
