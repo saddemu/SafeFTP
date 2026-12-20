@@ -15,11 +15,11 @@
 	},
 	"devDependencies": {
 		"@axe-core/playwright": "4.14.1",
-		"@biomejs/biome": "2.6.9",
-		"@lhci/cli": "0.16.1",
-		"@playwright/test": "1.65.1",
+		"@biomejs/biome": "2.6.11",
+		"@lhci/cli": "0.17.0",
+		"@playwright/test": "1.66.0",
 		"esbuild": "0.28.2",
-		"html-validate": "11.24.0",
+		"html-validate": "11.28.0",
 		"typescript": "7.0.2"
 	}
 }
